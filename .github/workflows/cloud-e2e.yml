@@ -171,7 +171,7 @@ jobs:
       RADIUS_SOURCE_REF: ${{ github.sha }}
     steps:
       - name: Checkout
-        timeout-minutes: 2
+        timeout-minutes: 1
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -273,26 +273,39 @@ jobs:
           echo "Radius release: $release" >>"$GITHUB_STEP_SUMMARY"
 
       - name: Install the Chromium browser
+        id: chromium
         if: steps.fixture.outputs.configured == 'true' && env.RADIUS_CLOUD_E2E_CANVAS_HOST == 'harness'
-        timeout-minutes: 2
+        timeout-minutes: 3
         shell: bash
         run: |
           set -euo pipefail
-          # Healthy installs take 18-27 s. Worst case: 2 x (40 + 5) s attempts, a 5 s apt wait, and a (10 + 5) s dpkg repair = 110 of 120 s.
-          attempts=2 cap=40 grace=5 settle=5 repair=10
+          # 2 x (60 + 5) s attempts, 20 s for apt and (10 + 5) s for dpkg leave 15 s for overhead.
+          attempts=2 cap=60 grace=5 settle=20 repair=10
           for attempt in $(seq 1 "$attempts"); do
             status=0
             timeout -k "$grace" "$cap" pnpm exec playwright install --with-deps chromium || status=$?
             if [[ $status -eq 0 ]]; then exit 0; fi
             [[ $attempt -lt $attempts ]] || break
-            echo "::warning::Chromium install attempt $attempt failed (exit $status; 124 or 137 means it ran past ${cap}s). Retrying."
-            # A killed attempt can leave apt-get running or dpkg half-done. Packages it
-            # already downloaded stay cached, and Playwright re-downloads an incomplete browser.
-            for _ in $(seq 1 "$settle"); do
-              pgrep -x 'apt-get|dpkg' >/dev/null || break
+            echo "::warning::Chromium install attempt $attempt failed (exit $status; limit ${cap}s)."
+            # sudo's apt-get can outlive Playwright and still hold the lists lock.
+            for ((waited=0; ; waited++)); do
+              probe=0
+              pgrep -x 'apt-get|dpkg' >/dev/null || probe=$?
+              if (( probe == 1 )); then break; fi
+              if (( probe != 0 )); then
+                echo "::error::Cannot check apt-get or dpkg activity (pgrep exit $probe)."
+                exit 1
+              fi
+              if (( waited >= settle )); then
+                echo "::error::apt-get or dpkg still running after ${settle}s; refusing to retry Chromium installation."
+                exit 1
+              fi
               sleep 1
             done
-            sudo timeout -k "$grace" "$repair" dpkg --configure -a || echo "::warning::dpkg --configure -a failed; retrying the install anyway."
+            sudo timeout -k "$grace" "$repair" dpkg --configure -a || {
+              echo "::error::dpkg --configure -a failed; refusing to retry Chromium installation."
+              exit 1
+            }
           done
           echo "::error::Chromium install failed after $attempts attempts (exit $status)."
           exit 1
@@ -511,9 +524,11 @@ jobs:
 
       # The first token is more than an hour old by now. The journey also
       # renews it before every stage, as the Azure journey does.
+      # Unlike Azure, AWS bypasses the implicit success() check. Require its
+      # browser, but keep login available for scale-down and diagnostics.
       - name: Create a GitHub App token for the AWS journey
         id: aws-app-token
-        if: ${{ !cancelled() && steps.fixture.outputs.configured == 'true' && steps.aws-login.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.fixture.outputs.configured == 'true' && steps.chromium.outcome == 'success' && steps.aws-login.outcome == 'success' }}
         timeout-minutes: 1
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
@@ -524,7 +539,7 @@ jobs:
 
       - name: Run AWS Cloud E2E
         id: aws
-        if: ${{ !cancelled() && steps.fixture.outputs.configured == 'true' && steps.aws-login.outcome == 'success' && steps.aws-app-token.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.fixture.outputs.configured == 'true' && steps.chromium.outcome == 'success' && steps.aws-login.outcome == 'success' && steps.aws-app-token.outcome == 'success' }}
         working-directory: packages/adapter-canvas
         env:
           RADIUS_CLOUD_E2E_CLOUD: aws

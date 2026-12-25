@@ -1265,11 +1265,10 @@ describe("cloud-e2e.yml Chromium install", () => {
       (step) => step.name === STEP
     );
 
-  it("retries inside its 2-minute limit, with every attempt capped", async () => {
+  it("fits both capped attempts and recovery inside the step limit", async () => {
     // A slow apt mirror once held the first attempt past the step limit, so a
     // capped attempt has to leave room for a second one.
     const step = await install();
-    expect(step?.["timeout-minutes"]).toBe(2);
     expect(step?.shell).toBe("bash");
     expect(step?.run).toContain(`timeout -k "$grace" "$cap" ${INSTALL}`);
     expect(step?.run).toContain(
@@ -1284,11 +1283,11 @@ describe("cloud-e2e.yml Chromium install", () => {
       "settle",
       "repair"
     ].map(value);
-    // The slowest healthy install measured, and time for the step to start.
-    const SLOWEST_HEALTHY_SECONDS = 27;
+    // A slow package list fetch exceeded 40s and still held the lock 5s later.
     const HEADROOM_SECONDS = 10;
     expect(attempts).toBeGreaterThanOrEqual(2);
-    expect(cap).toBeGreaterThan(SLOWEST_HEALTHY_SECONDS);
+    expect(cap).toBeGreaterThan(40);
+    expect(settle).toBeGreaterThan(5);
     expect(
       attempts * (cap + grace) +
         (attempts - 1) * (settle + repair + grace) +
@@ -1296,6 +1295,35 @@ describe("cloud-e2e.yml Chromium install", () => {
     ).toBeLessThanOrEqual((step?.["timeout-minutes"] ?? 0) * 60);
   });
 
+  it("requires successful browser setup without coupling AWS to Azure", async () => {
+    const all = steps((await parseWorkflow(RUN_WORKFLOW)).jobs?.["cloud-e2e"]);
+    const browser = await install();
+    expect(browser?.id).toBe("chromium");
+    expect(browser?.["continue-on-error"]).toBeUndefined();
+    const azure = all.findIndex((step) => step.id === "azure");
+    // The implicit success() skips Azure on failure but accepts a skipped
+    // Chromium install on the Copilot app host.
+    expect(azure).toBeGreaterThan(
+      all.findIndex((step) => step.id === "chromium")
+    );
+    expect(all[azure]?.if).toBe("steps.fixture.outputs.configured == 'true'");
+    for (const id of ["aws-app-token", "aws"]) {
+      const condition = all.find((step) => step.id === id)?.if;
+      expect(condition).toContain("&& steps.chromium.outcome == 'success' &&");
+      expect(condition).not.toContain("steps.azure");
+    }
+    expect(all.find((step) => step.id === "aws-login")?.if).not.toContain(
+      "steps.chromium"
+    );
+  });
+
+  const attempt = ["timeout -k 5 60", INSTALL];
+  const probe = "pgrep -x apt-get|dpkg";
+  const wait = (seconds: number) => [
+    ...Array.from({ length: seconds }, () => [probe, "sleep 1"]).flat(),
+    probe
+  ];
+  const configure = "sudo timeout -k 5 10 dpkg --configure -a";
   it.each([
     {
       label: "the first attempt succeeds",
@@ -1303,45 +1331,43 @@ describe("cloud-e2e.yml Chromium install", () => {
       busy: 0,
       repair: 0,
       status: 0,
-      calls: ["timeout -k 5 40", INSTALL]
+      calls: attempt
     },
     {
-      label: "a timed-out attempt leaves apt busy, then the retry succeeds",
-      outcomes: "124 0",
-      busy: 2,
+      label: "a killed install leaves apt busy until the last check",
+      outcomes: "137 0",
+      busy: 20,
       repair: 0,
       status: 0,
-      calls: [
-        "timeout -k 5 40",
-        INSTALL,
-        "pgrep -x apt-get|dpkg",
-        "sleep 1",
-        "pgrep -x apt-get|dpkg",
-        "sleep 1",
-        "pgrep -x apt-get|dpkg",
-        "sudo timeout -k 5 10 dpkg --configure -a",
-        "timeout -k 5 40",
-        INSTALL
-      ]
+      calls: [...attempt, ...wait(20), configure, ...attempt]
     },
     {
-      label:
-        "apt never exits and the dpkg repair fails, then the retry succeeds",
-      outcomes: "124 0",
-      busy: 99,
+      label: "apt remains busy past the deadline",
+      outcomes: "137",
+      busy: 21,
+      repair: 0,
+      status: 1,
+      error: "apt-get or dpkg still running",
+      calls: [...attempt, ...wait(20)]
+    },
+    {
+      label: "the process check fails",
+      outcomes: "124",
+      busy: 0,
+      probeError: 2,
+      repair: 0,
+      status: 1,
+      error: "Cannot check apt-get or dpkg activity",
+      calls: [...attempt, probe]
+    },
+    {
+      label: "dpkg repair fails",
+      outcomes: "124",
+      busy: 0,
       repair: 2,
-      status: 0,
-      calls: [
-        "timeout -k 5 40",
-        INSTALL,
-        ...Array.from({ length: 5 }, () => [
-          "pgrep -x apt-get|dpkg",
-          "sleep 1"
-        ]).flat(),
-        "sudo timeout -k 5 10 dpkg --configure -a",
-        "timeout -k 5 40",
-        INSTALL
-      ]
+      status: 1,
+      error: "dpkg --configure -a failed",
+      calls: [...attempt, probe, configure]
     },
     {
       label: "every attempt fails",
@@ -1349,18 +1375,12 @@ describe("cloud-e2e.yml Chromium install", () => {
       busy: 0,
       repair: 0,
       status: 1,
-      calls: [
-        "timeout -k 5 40",
-        INSTALL,
-        "pgrep -x apt-get|dpkg",
-        "sudo timeout -k 5 10 dpkg --configure -a",
-        "timeout -k 5 40",
-        INSTALL
-      ]
+      error: "Chromium install failed after 2 attempts (exit 1).",
+      calls: [...attempt, probe, configure, ...attempt]
     }
   ])(
     "runs the install shell when $label",
-    async ({ outcomes, busy, repair, status, calls }) => {
+    async ({ outcomes, busy, probeError, repair, status, calls, error }) => {
       const step = await install();
       expect(step?.run).toBeDefined();
       const directory = await mkdtemp(path.join(tmpdir(), "chromium-install-"));
@@ -1376,6 +1396,7 @@ describe("cloud-e2e.yml Chromium install", () => {
             CALLS: log,
             OUTCOMES: outcomes,
             BUSY: String(busy),
+            PROBE_ERROR: String(probeError ?? 0),
             REPAIR: String(repair)
           },
           input: `
@@ -1390,6 +1411,7 @@ describe("cloud-e2e.yml Chromium install", () => {
             }
             pgrep() {
               echo "pgrep $*" >>"$CALLS"
+              if (( PROBE_ERROR )); then return "$PROBE_ERROR"; fi
               busy=$((busy - 1))
               [[ $busy -ge 0 ]]
             }
@@ -1404,20 +1426,12 @@ describe("cloud-e2e.yml Chromium install", () => {
         expect((await readFile(log, "utf8")).trimEnd().split("\n")).toEqual(
           calls
         );
-        const retried = outcomes.includes(" ");
-        expect(
-          result.stdout.includes(
-            "::warning::Chromium install attempt 1 failed (exit 124"
-          )
-        ).toBe(retried);
-        expect(result.stdout.includes("dpkg --configure -a failed")).toBe(
-          repair !== 0
-        );
-        expect(
-          result.stdout.includes(
-            "::error::Chromium install failed after 2 attempts (exit 1)."
-          )
-        ).toBe(status !== 0);
+        if (outcomes !== "0")
+          expect(result.stdout).toContain(
+            `::warning::Chromium install attempt 1 failed (exit ${outcomes.split(" ")[0]}`
+          );
+        if (error) expect(result.stdout).toContain(`::error::${error}`);
+        else expect(result.stdout).not.toContain("::error::");
       } finally {
         await rm(directory, { recursive: true, force: true });
       }
