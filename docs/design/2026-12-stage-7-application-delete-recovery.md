@@ -5,7 +5,9 @@
 
 ## Overview
 
-**Status: Accepted; hosted qualification pending.** Standalone application deletion will not support deleting the original deployment again after a rejected delete workflow creates a newer GitHub deployment record. The release gate instead requires hosted qualification of recovery through a fresh deployment. This decision does not relax admission or declare Stage 7 complete.
+The [Stage 7 qualification evidence amendment](./2026-12-stage-7-qualification-evidence-amendment.md) supersedes this document's standalone-only live qualification sequence. The recovery and admission behavior described here is unchanged.
+
+Standalone application deletion will not support deleting the original deployment again after a rejected delete workflow creates a newer GitHub deployment record. A separately approved fresh deploy can establish a new eligible record. This decision does not relax admission or declare Stage 7 complete.
 
 ## Terms and definitions
 
@@ -19,7 +21,7 @@
 ### Goals
 
 - Defer only exact re-admission. Retain independent approval, force parity, Canvas parity, and hosted qualification of the production composition.
-- Demonstrate that after definitive settlement an independently approved fresh deployment can complete and its new, exact record can be deleted.
+- Preserve the option to independently approve a fresh deployment and then separately approve deletion of its new, exact record.
 
 ### Non-goals
 
@@ -92,7 +94,7 @@ When a newer record blocks the original target, refuse without dispatch. Give th
 
 ## Test plan
 
-Using the production composition in separately authorized disposable infrastructure, reject an exact delete attempt, verify definitive settlement, independently approve and complete a fresh deploy, then independently approve and delete the new deployment. Show that the original target is refused and an unresolved claim blocks concurrent deploy and delete. Retain force-after-conflict, independent review, Canvas HTTP and J-08, restart and lost-receipt coverage, and the repository and built-extension gates. Record the tested candidate SHA and provider. No-op fixtures do not qualify production behavior.
+Use the [qualification evidence amendment's test plan](./2026-12-stage-7-qualification-evidence-amendment.md#test-plan). The original live rejection and fresh deploy/delete sequence is optional and requires separate authorization. No-op fixtures do not qualify production behavior.
 
 ## Security
 
@@ -104,7 +106,7 @@ Existing Canvas behavior and durable claim records are unchanged. No new standal
 
 ## Monitoring and logging
 
-Use the existing redacted diagnostics and correlation ID to find the original run. Record settlement evidence and the fresh deploy and delete run IDs in qualification results without credentials or artifact contents.
+Use the existing redacted diagnostics and correlation ID to find the original run. Record settlement evidence and any separately authorized live run IDs in qualification results without credentials or artifact contents.
 
 ## Development plan
 
