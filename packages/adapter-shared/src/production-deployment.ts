@@ -53,7 +53,6 @@ import { assertDeployDependencies } from "./deployment-service-dependencies.js";
 
 export interface ProductionDeploymentPorts {
   reserveMutation: DeploymentRuntimePorts["reserveMutation"];
-  awsEnabled: boolean;
   execute: DeploymentObservationExecutor & DeploymentCommandExecutor;
   ghCommandPresentation?: GhCommandPresentation;
   readProcessEnv(): NodeJS.ProcessEnv;
@@ -88,7 +87,7 @@ export function createProductionDeploymentRuntime(
     "sleep"
   ]);
   const repository = createDeploymentRepository(ports);
-  const workflows = createDeploymentWorkflows(ports.awsEnabled, {
+  const workflows = createDeploymentWorkflows({
     ...repository,
     readRepositoryFile: repository.readFileResult,
     now: ports.now,
@@ -142,7 +141,6 @@ export function createProductionDeploymentRuntime(
   });
   const runtime = createDeploymentRuntime({
     reserveMutation: ports.reserveMutation,
-    awsEnabled: ports.awsEnabled,
     now: ports.now,
     id: ports.id,
     reportError,

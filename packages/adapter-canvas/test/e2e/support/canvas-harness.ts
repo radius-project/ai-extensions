@@ -493,11 +493,6 @@ interface CanvasHarnessOptions {
   /** Defaults to "fake", so every existing suite is unaffected. */
   mode?: CanvasHarnessMode;
   /**
-   * The AWS switch. Users run with it on; suites default it off so the
-   * rollback path stays covered, and AWS suites turn it on.
-   */
-  awsEnabled?: boolean;
-  /**
    * Cloud mode only: an absolute path to a real clone to run against, disjoint
    * from the checkout running the suite. The caller owns its lifecycle; the
    * harness never deletes or resets a directory it did not create.
@@ -1252,10 +1247,13 @@ export function cleanupHistoryScenario(
       "verify-aws.yml",
       "run-rad-commands.yml",
       "run-rad-commands-azure.yml",
+      "run-rad-commands-aws.yml",
       "delete-application.yml",
       "delete-azure.yml",
+      "delete-aws.yml",
       "delete-environment.yml",
-      "delete-environment-azure.yml"
+      "delete-environment-azure.yml",
+      "delete-environment-aws.yml"
     ].map((file) =>
       missingGhContent(
         `/repos/radius-project/ai-extensions/contents/.github/extension/${file}?ref=main`
@@ -1944,7 +1942,6 @@ export class CanvasHarness {
         redact: ghModule.redactGhCredentials
       });
       deploymentRuntime = production.createProductionDeploymentRuntime({
-        awsEnabled: options.awsEnabled ?? false,
         reserveMutation: reserveDeploymentMutation
       });
       deploymentRuntime.subscribeDispatch(production.invalidateDeployListCache);
@@ -1955,7 +1952,6 @@ export class CanvasHarness {
       const environment = createProductionEnvironmentBinding({
         executionOwner,
         accountContext,
-        awsEnabled: options.awsEnabled ?? false,
         invalidateEnvironmentListing: production.invalidateEnvironmentListCache,
         get environmentOperationRunner() {
           return environmentOperationRunner;
@@ -1969,7 +1965,6 @@ export class CanvasHarness {
           applicationDeleteRecovery,
           reserveDeploymentMutation,
           accountContext,
-          awsEnabled: options.awsEnabled ?? false,
           deploymentRuntime,
           serverDependencies: {
             preferredPort: async () => 0,
@@ -2664,16 +2659,12 @@ export class CanvasHarness {
 }
 
 export const test = base.extend<{
-  awsEnabled: boolean;
   canvas: CanvasHarness;
 }>({
-  // Opt in per describe block with `test.use({ awsEnabled: true })`.
-  awsEnabled: [false, { option: true }],
-  canvas: async ({ page, awsEnabled }, use, testInfo) => {
+  canvas: async ({ page }, use, testInfo) => {
     const canvas = await CanvasHarness.create({
       page,
-      title: testInfo.title,
-      awsEnabled
+      title: testInfo.title
     });
     try {
       await use(canvas);

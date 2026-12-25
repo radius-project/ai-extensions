@@ -44,7 +44,6 @@ export interface DeploymentRuntimePorts extends DeploymentOwnerPorts {
   reserveMutation(
     target: Pick<DeploymentTarget, "repo" | "environment">
   ): Promise<(() => void) | null>;
-  awsEnabled: boolean;
   resolveDefaultBranch(repo: string): Promise<string>;
   normalizeAppFile(path: string): string;
   resolveDeployment(
@@ -109,8 +108,6 @@ export function createDeploymentRuntime(ports: DeploymentRuntimePorts) {
     "statusBlocksMutation",
     "createExecution"
   ]);
-  if (typeof ports.awsEnabled !== "boolean")
-    throw new Error("createDeploymentRuntime requires awsEnabled.");
   const owner = createDeploymentOwner<DeploymentState>(ports);
   async function publishDelivery(
     invocation: DeploymentInvocation<DeploymentState>,
@@ -179,7 +176,6 @@ export function createDeploymentRuntime(ports: DeploymentRuntimePorts) {
         previous: prior?.target,
         previousAppFile: prior?.state.deployParams?.appFile,
         workspace: context.workspace,
-        awsEnabled: ports.awsEnabled,
         normalizeAppFile: ports.normalizeAppFile
       };
       resolved = resolveDeploymentTarget(input, options);

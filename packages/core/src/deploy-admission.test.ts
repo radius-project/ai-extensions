@@ -29,7 +29,7 @@ describe("deploymentStatusBlocksMutation", () => {
 });
 
 function options() {
-  return { awsEnabled: false, normalizeAppFile: (path: string) => path };
+  return { normalizeAppFile: (path: string) => path };
 }
 
 describe("deployment target admission", () => {
@@ -82,24 +82,24 @@ describe("deployment target admission", () => {
     });
   });
 
-  it.each(["aws", "unknown"])("refuses a disabled provider %s", (provider) => {
+  it("refuses an unsupported provider", () => {
     expect(
-      resolveDeploymentTarget({ ...previous, provider }, options())
+      resolveDeploymentTarget({ ...previous, provider: "unknown" }, options())
     ).toMatchObject({
       status: 400,
-      error: expect.stringContaining("not enabled")
+      error: "The requested deployment provider is not supported."
     });
   });
 
-  it("preserves enabled AWS and explicit model selection", () => {
+  it("preserves AWS and explicit model selection", () => {
     const input = {
       ...previous,
       provider: "aws",
       appFile: ".radius/custom.bicep"
     };
-    expect(
-      resolveDeploymentTarget(input, { ...options(), awsEnabled: true })
-    ).toEqual({ target: input });
+    expect(resolveDeploymentTarget(input, options())).toEqual({
+      target: input
+    });
   });
 
   it.each([
@@ -116,7 +116,7 @@ describe("deployment target admission", () => {
           attemptId: "repair",
           [field]: value
         },
-        { ...options(), previous, awsEnabled: true }
+        { ...options(), previous }
       )
     ).toMatchObject({ status: 409 });
   });
@@ -237,7 +237,6 @@ describe("deployment target admission", () => {
     };
     const base = {
       ...options(),
-      awsEnabled: true,
       previous: prior,
       previousAppFile: "custom.bicep",
       workspace: { repo: "FIXTURE/APP", branch: "workspace" }

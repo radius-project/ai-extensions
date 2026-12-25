@@ -33,8 +33,6 @@ export type OperationStartConflict = Extract<
 // under one interface keeps the composition root readable without turning any
 // of them into a broad port object.
 export interface CreateOperationDependencies {
-  // The developer-only AWS switch. Off, AWS environments are refused.
-  awsEnabled: boolean;
   // Pure guards and factories. Injected rather than imported so the module
   // spawns nothing and the boundary of what this route can reach stays visible.
   isValidRepoSlug(value: unknown): boolean;

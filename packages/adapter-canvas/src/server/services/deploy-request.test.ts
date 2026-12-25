@@ -320,7 +320,7 @@ describe("deployment HTTP request adapter", () => {
       expectNoDeployment(h);
     });
 
-    it("leaves a provider that is not enabled to the runtime", async () => {
+    it("leaves an unsupported provider to the runtime", async () => {
       const h = harness();
       h.dependencies.readModelForSelection.mockImplementation(
         files({ stage: "model" })
@@ -328,11 +328,11 @@ describe("deployment HTTP request adapter", () => {
       expect(
         await h.service.deploy({
           instanceId: "panel",
-          body: body({ provider: "aws" })
+          body: body({ provider: "gcp" })
         })
       ).toEqual({
         status: 400,
-        body: { error: "The requested deployment provider is not enabled." }
+        body: { error: "The requested deployment provider is not supported." }
       });
       expect(h.dependencies.readModelForSelection).not.toHaveBeenCalled();
       expect(h.dependencies.queuePreparation).not.toHaveBeenCalled();

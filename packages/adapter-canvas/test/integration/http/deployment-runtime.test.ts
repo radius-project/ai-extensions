@@ -33,11 +33,7 @@ afterEach(async () => {
   }
 });
 
-function harness(
-  abandonment = false,
-  graphBuild?: typeof buildGraphViaRad,
-  awsEnabled = false
-) {
+function harness(abandonment = false, graphBuild?: typeof buildGraphViaRad) {
   // The branch has no stage record unless a test sets one.
   const modelSources = new Map<string, string | null | Error>([
     [".radius/app.origin.json", null]
@@ -52,7 +48,6 @@ function harness(
   let observation: WorkflowObservationScope | undefined;
   const resolveDeployment = vi.fn(async () => null);
   const deployment = createTestDeploymentRuntime({
-    awsEnabled,
     resolveDeployment,
     createExecution: (_invocation, _workspace, plannedGraph) => {
       observation = createWorkflowObservationScope(() => {
@@ -300,7 +295,7 @@ describe("shared deployment runtime through production Canvas HTTP", () => {
   });
 
   it("clears projected defaults before a new deployment after switching repositories", async () => {
-    const h = harness(false, undefined, true);
+    const h = harness();
     const entry = await h.server.getOrCreateServer("panel", "deploying");
     entry.state.contextRepo = target.repo;
     entry.state.plannedRepo = target.repo;
@@ -730,7 +725,6 @@ describe("Deploy on a stage-recorded model through production Canvas HTTP", () =
   function preparation(options: {
     remote?: { origin?: string; model?: string };
     local?: { origin?: string; model?: string };
-    awsEnabled?: boolean;
     prompt?: () => Promise<unknown>;
     git?: boolean;
   }) {
@@ -801,7 +795,6 @@ describe("Deploy on a stage-recorded model through production Canvas HTTP", () =
     const finished = createDeferred<void>();
     const monitored = vi.fn();
     const deployment = createTestDeploymentRuntime({
-      awsEnabled: options.awsEnabled ?? false,
       resolveDeployment: async () => null,
       createExecution: () => ({
         observation: createWorkflowObservationScope(() => {
@@ -820,7 +813,6 @@ describe("Deploy on a stage-recorded model through production Canvas HTTP", () =
     const server = createTestCanvasServerRuntime({
       executionOwner: createEnvironmentExecutionOwner(),
       deploymentRuntime: deployment,
-      awsEnabled: options.awsEnabled ?? false,
       cliExec: (_command, args, _options, callback) => {
         const path = args
           .find((arg) => arg.startsWith("/repos/acme/widgets/contents/"))
@@ -1020,7 +1012,7 @@ describe("Deploy on a stage-recorded model through production Canvas HTTP", () =
 
   it("names radius-app-plan and radius-app-complete for AWS", async () => {
     const files = { model: MODEL, origin: record({ stage: "model" }) };
-    const h = preparation({ awsEnabled: true, local: files });
+    const h = preparation({ local: files });
     const entry = await h.panel();
     const response = await post(entry, "/api/deploy", {
       ...click,

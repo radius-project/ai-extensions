@@ -50,7 +50,7 @@ const deferred = <T>() => {
   return { promise, resolve };
 };
 
-function harness(awsEnabled = true) {
+function harness() {
   const registry = createRegistry();
   const owner = createEnvironmentExecutionOwner();
   const session = createSessionHolder();
@@ -59,7 +59,6 @@ function harness(awsEnabled = true) {
   const schedule = vi.fn(() => true);
   const persist = vi.fn(async () => {});
   const start = createSetupStartService({
-    awsEnabled,
     isValidRepoSlug,
     isResourceGroupName,
     isAksClusterName,
@@ -159,29 +158,8 @@ function interactionId(result: EnvironmentToolResult): string {
 }
 
 describe("environment tool handlers", () => {
-  it("does not consult account readiness after disabled AWS reaches service admission", async () => {
-    const h = harness(false);
-    expect(
-      await h.tools.start({
-        ...target,
-        provider: "aws",
-        accountId: "123456789012",
-        region: "us-west-2",
-        cluster: "eks",
-        vpcId: "vpc",
-        subnetIds: "subnet",
-        roleName: "fixture",
-        namespace: "INVALID"
-      })
-    ).toMatchObject({ kind: "refused", code: "provider-unsupported" });
-    expect(h.ports.workspace).toHaveBeenCalledOnce();
-    expect(h.ports.validateBranch).toHaveBeenCalledOnce();
-    expect(h.ports.account).not.toHaveBeenCalled();
-    expect(h.persist).not.toHaveBeenCalled();
-    expect(h.schedule).not.toHaveBeenCalled();
-  });
-  it("retains local branch preflight before disabled AWS admission", async () => {
-    const h = harness(false);
+  it("retains local branch preflight before AWS admission", async () => {
+    const h = harness();
     vi.mocked(h.ports.workspace).mockResolvedValue({
       repo: "different/app",
       branch: ""
@@ -967,7 +945,6 @@ describe("environment tool handlers", () => {
         },
         schedule,
         invalidateEnvironmentListing: vi.fn(),
-        awsEnabled: false,
         removeAwsDeployIdentityLock: async () => {
           throw new Error("Unexpected AWS lock removal");
         }

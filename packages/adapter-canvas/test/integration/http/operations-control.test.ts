@@ -152,7 +152,6 @@ function start(): Harness {
       invalidateEnvironmentListing: (repo) => {
         invalidatedListings.push(repo);
       },
-      awsEnabled: true,
       removeAwsDeployIdentityLock: (lock) => {
         removedLocks.push(lock);
         return Promise.resolve({ ok: true, removed: true });
@@ -170,7 +169,6 @@ function start(): Harness {
         now: () => 0
       },
       {
-        awsEnabled: false,
         isValidRepoSlug: (value) =>
           typeof value === "string" && /^[^/\s]+\/[^/\s]+$/.test(value),
         isResourceGroupName: () => true,

@@ -166,7 +166,7 @@ import {
   findDeleteEnvironmentRefusalProblems,
   findDeployedApplicationProblems,
   findSurvivingArtifactProblems,
-  azureLifecycleWorkflows,
+  AZURE_LIFECYCLE_WORKFLOWS,
   readApplicationNames,
   repositoryListingPath,
   requireSingleApplication
@@ -965,7 +965,7 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
           ),
           cloud.environmentName
         ),
-        requiredPaths: azureLifecycleWorkflows(true)
+        requiredPaths: AZURE_LIFECYCLE_WORKFLOWS
       });
       expect(
         publication.outcome,

@@ -87,7 +87,6 @@ function composeControls(
       throw new Error("Stop must not schedule work");
     },
     invalidateEnvironmentListing: () => {},
-    awsEnabled: true,
     removeAwsDeployIdentityLock: async () => {
       throw new Error("Unexpected AWS lock removal");
     }

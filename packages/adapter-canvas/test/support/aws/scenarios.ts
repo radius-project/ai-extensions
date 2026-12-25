@@ -445,7 +445,6 @@ export async function runAwsRollback(
   const steps: string[] = [];
   const pass = await rollbackAwsSetupArtifacts(op, {
     attempt,
-    awsEnabled: true,
     selected: provenOwnedCleanupTargets(op),
     access: scenario.access,
     steps,
@@ -460,7 +459,6 @@ export async function runAwsRollback(
   }
   if (scenario.stopped) return;
   await releaseRecordedAwsLock(op, {
-    awsEnabled: true,
     remove: (lock) =>
       removeAwsDeployIdentityLock(lock, scenario.outside.runAws),
     errorMessage
@@ -641,7 +639,6 @@ export async function runRepair(
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const service = createAwsTrustRepairService({
     reserveMutation: createTestMutationClaims().reserveDeploymentMutation,
-    awsEnabled: true,
     readInstanceState: () => ({
       deployStatus: "failed",
       deployErrorKind: "cloud-auth-drift",

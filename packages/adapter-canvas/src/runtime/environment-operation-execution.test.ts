@@ -32,7 +32,6 @@ function executionDependencies(
   executionOwner = createEnvironmentExecutionOwner()
 ): EnvironmentOperationExecutionDependencies {
   return {
-    awsEnabled: false,
     awsEnvironmentAccess: {
       setup: unavailable,
       release: unavailable,
@@ -79,7 +78,6 @@ afterEach(() => {
 describe("environment operation execution", () => {
   it.each([
     "accountContext",
-    "awsEnabled",
     "awsEnvironmentAccess",
     "verificationStatus",
     "invalidateEnvironmentListing"
@@ -184,7 +182,6 @@ describe("environment operation execution", () => {
         }
       });
       const execution = createEnvironmentOperationExecution({
-        awsEnabled: false,
         awsEnvironmentAccess: {
           setup: unavailable,
           release: unavailable,
@@ -254,7 +251,6 @@ describe("environment operation execution", () => {
       withSelectedAccount: unavailable
     });
     const execution = createEnvironmentOperationExecution({
-      awsEnabled: false,
       awsEnvironmentAccess: {
         setup: unavailable,
         release: unavailable,

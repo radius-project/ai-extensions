@@ -16,7 +16,6 @@ export function createFakeDeploymentRuntime(
     reportError: (error) => {
       throw error;
     },
-    awsEnabled: false,
     reserveMutation:
       overrides.reserveMutation ??
       createTestMutationClaims().reserveDeploymentMutation,

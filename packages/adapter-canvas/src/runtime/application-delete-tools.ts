@@ -216,7 +216,6 @@ export function createApplicationDeleteTools(
         selection,
         approvedLogin: login,
         force,
-        awsEnabled: deps.awsEnabled,
         github: {
           ...github,
           resolveDeployment: observation.resolveDeployment,

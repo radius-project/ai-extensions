@@ -15,7 +15,7 @@ import {
 } from "../../../src/infra.js";
 import { REQUIRED_DEFAULT_BRANCH_WORKFLOWS } from "./create-environment-journey.js";
 import {
-  azureLifecycleWorkflows,
+  AZURE_LIFECYCLE_WORKFLOWS,
   deploymentNamespace,
   classifyDeploymentDeletion,
   classifyDeploymentPresence,
@@ -120,11 +120,8 @@ describe("required workflow and variable inventories", () => {
     ]);
   });
 
-  it("requires the AWS workflows too when the Azure journey runs with AWS on", () => {
-    expect(azureLifecycleWorkflows(false)).toEqual(
-      REQUIRED_LIFECYCLE_WORKFLOWS
-    );
-    expect(azureLifecycleWorkflows(true)).toEqual([
+  it("requires the AWS workflows too in the Azure journey", () => {
+    expect(AZURE_LIFECYCLE_WORKFLOWS).toEqual([
       ...REQUIRED_LIFECYCLE_WORKFLOWS,
       `.github/workflows/${DEPLOY_AWS_FILE}`,
       `.github/workflows/${DELETE_AWS_FILE}`,

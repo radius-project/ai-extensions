@@ -115,8 +115,8 @@ describe("unregistered immutable application deletion", () => {
     identity: { state: "known", application: "todo" } as const
   };
 
-  async function execution(includeAws = false) {
-    const ports = await fixture(includeAws);
+  async function execution(aws = false) {
+    const ports = await fixture(aws);
     const dir = await mkdtemp(join(tmpdir(), "radius-delete-"));
     onTestFinished(() => rm(dir, { recursive: true, force: true }));
     ports.replies.set(root, {
@@ -147,7 +147,6 @@ describe("unregistered immutable application deletion", () => {
       selection: { ...deployment },
       approvedLogin: "operator",
       force: false,
-      awsEnabled: includeAws,
       github: {
         login: "operator",
         ...ports,
@@ -334,7 +333,7 @@ describe("unregistered immutable application deletion", () => {
   it.each([
     { approvedLogin: "other" },
     { selection: { ...deployment, deploymentId: "" } },
-    { selection: { ...deployment, provider: "aws" } },
+    { selection: { ...deployment, provider: "unknown" } },
     { selection: { ...deployment, runAttempt: 2 } }
   ])("refuses an unsafe request before dispatch (%j)", async (change) => {
     const { request, send } = await execution();
@@ -470,17 +469,6 @@ describe("unregistered immutable application deletion", () => {
     expect(JSON.parse(send.mock.calls[0][1].stdin)).toMatchObject({
       ref: `refs/tags/${immutableDeleteBundleTag(source, "azure-aws")}`,
       inputs: { approved_provider: "aws" }
-    });
-  });
-
-  it("uses the Azure bundle for an Azure deployment with AWS on", async () => {
-    const { request, send } = await execution();
-    await expect(
-      executeImmutableApplicationDelete({ ...request, awsEnabled: true })
-    ).resolves.toMatchObject({ kind: "accepted", runId: 99 });
-    expect(JSON.parse(send.mock.calls[0][1].stdin)).toMatchObject({
-      ref: `refs/tags/${tag}`,
-      inputs: { approved_provider: "azure" }
     });
   });
 
@@ -648,7 +636,7 @@ describe("unregistered immutable application deletion", () => {
     expect(send).not.toHaveBeenCalled();
   });
 
-  it("uses the original AWS rollout and target across identity verification", async () => {
+  it("uses the original AWS target across identity verification", async () => {
     const { request, send } = await execution(true);
     request.selection.provider = "aws";
     request.github.resolveDeployment.mockResolvedValue({
@@ -656,7 +644,6 @@ describe("unregistered immutable application deletion", () => {
       provider: "aws"
     });
     request.github.verifyIdentity.mockImplementationOnce(async () => {
-      request.awsEnabled = false;
       request.target.repo = "fixture/other";
       request.target.environment = "another";
     });
@@ -1009,6 +996,20 @@ describe("immutable delete bundle", () => {
     expect(azureOnlyDeleteWorkflows(full)).toEqual(
       await renderDeleteWorkflowBundle("Preview", false, source, template)
     );
+  });
+
+  it.each([
+    ["leaves an AWS job", "  AWS:"],
+    ["hides an AWS reference under another job name", "  cloud:"]
+  ])("refuses Azure bundle dispatcher drift that %s", async (_label, job) => {
+    await expect(
+      renderDeleteWorkflowBundle("Preview", false, source, async (name) => {
+        const body = await template(name);
+        return name === "delete-application.yml" ?
+            body.replace("  aws:", job)
+          : body;
+      })
+    ).rejects.toThrow(/must not contain an AWS job or workflow reference/u);
   });
 
   it.each(["azure", "azure-aws"] as const)(

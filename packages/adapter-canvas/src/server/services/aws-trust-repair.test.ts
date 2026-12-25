@@ -39,7 +39,6 @@ function service(
     reserveMutation:
       overrides.reserveMutation ??
       createTestMutationClaims().reserveDeploymentMutation,
-    awsEnabled: true,
     readInstanceState: (instanceId) => {
       expect(instanceId).toBe("panel-a");
       return state;
@@ -152,25 +151,6 @@ describe("AWS trust repair service", () => {
     await expect(test.run()).resolves.toMatchObject({
       status: 503,
       body: { code: "repair-admission-unavailable" }
-    });
-    expect(test.reads).toEqual([]);
-    expect(test.repairs).toEqual([]);
-  });
-
-  it("refuses while the AWS developer switch is off, without reading anything", async () => {
-    const test = service(failedSignIn, {
-      awsEnabled: false,
-      readInstanceState: () => {
-        throw new Error("Unexpected state read");
-      }
-    });
-    expect(await test.run()).toEqual({
-      status: 400,
-      body: {
-        code: "provider-unsupported",
-        error:
-          "AWS environments aren't supported yet, so Radius repaired nothing."
-      }
     });
     expect(test.reads).toEqual([]);
     expect(test.repairs).toEqual([]);

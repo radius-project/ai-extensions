@@ -7,8 +7,8 @@
 //
 // Edge floats with Radius main. The commit pins only the installer, by its
 // checksum, and the contrib catalog; the CLI and control-plane images are
-// whatever edge is when the workflow runs. #1130 replaces this with the first
-// Radius release that has both commits before AWS is turned on for users.
+// whatever edge is when the workflow runs. AWS launches on edge; after launch,
+// #1130 replaces this with the first Radius release that has both commits.
 export const AWS_RADIUS_RELEASE = {
   tag: "edge",
   commit: "15ca204ae62238ba6469a7adfaef44cd411a3159",
@@ -24,7 +24,8 @@ export const AWS_RADIUS_RELEASE = {
 // published from that commit by its digest, so the types do not float. To move
 // it forward, take the digest of the current `edge` tag and the commit in its
 // `org.opencontainers.image.revision` annotation; the live test checks that
-// they agree. #1130 replaces this with the first release that has the types.
+// they agree. After launch, #1130 replaces this with the first release that
+// has the types.
 //
 // show-radius-type.mjs loads this file directly, so it has no imports.
 export const AWS_RADIUS_TYPES = {

@@ -117,8 +117,6 @@ import {
 } from "./environment-setup-effects.js";
 const GH_COMMAND_PRESENTATION = resolveGhCommandPresentation();
 export interface EnvironmentOperationExecutionDependencies {
-  // The AWS developer switch. Cleanup runs no AWS command while it is off.
-  awsEnabled: boolean;
   invalidateEnvironmentListing: (repo: string) => void;
   awsEnvironmentAccess: Pick<
     AwsEnvironmentAccess<EnvironmentOperationRecord>,
@@ -175,8 +173,6 @@ export function createEnvironmentOperationExecution(
   const instanceId = dependencies.presentation?.instanceId;
   if (!accountContext)
     throw new Error("Missing request coordinator dependency: accountContext");
-  if (typeof dependencies.awsEnabled !== "boolean")
-    throw new Error("Missing request coordinator dependency: awsEnabled");
   if (typeof invalidateEnvironmentListing !== "function")
     throw new Error(
       "Missing request coordinator dependency: invalidateEnvironmentListing"
@@ -959,7 +955,6 @@ export function createEnvironmentOperationExecution(
     // The AWS changes go before the GitHub environment, the reverse of setup.
     const awsPass = await rollbackAwsSetupArtifacts(op, {
       attempt,
-      awsEnabled: dependencies.awsEnabled,
       selected,
       access: awsEnvironmentAccess,
       steps,
@@ -1032,7 +1027,6 @@ export function createEnvironmentOperationExecution(
     // Last, after everything this pass removes: the lock is what tells another
     // run that this setup may still be changing the role.
     await releaseRecordedAwsLock(op, {
-      awsEnabled: dependencies.awsEnabled,
       remove: (lock) => removeAwsDeployIdentityLock(lock, runAwsCli),
       errorMessage
     });

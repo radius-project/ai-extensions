@@ -98,7 +98,6 @@ async function startExtension(
   const owner = createEnvironmentExecutionOwner();
   const runtime = createTestCanvasServerRuntime({
     executionOwner: owner,
-    awsEnabled: true,
     accountContext: createEnvironmentAccountContext(
       `aws-stop-points-${panel}`,
       createGitHubAccountCoordinator({

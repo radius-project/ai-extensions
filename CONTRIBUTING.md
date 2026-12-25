@@ -106,10 +106,6 @@ pnpm typecheck       # typecheck core + shared + canvas
 > (`@github/copilot-sdk`) at runtime, so the build intentionally leaves it
 > unbundled.
 
-### AWS switch
-
-AWS environments are on by default. The switch stays as a rollback lever: start the Copilot app with `RADIUS_CANVAS_AWS=0` in its environment to turn AWS off. The extension reads the switch once at startup. With it on, the canvas offers AWS credential profiles, creates and deletes AWS environments, and commits the AWS workflows to the repository. Any other value, or no value, keeps AWS on.
-
 ## Testing
 
 Tests live across the workspace packages and run together through the root [Vitest](https://vitest.dev/) projects configuration.

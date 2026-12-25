@@ -82,12 +82,9 @@ function readsParameterSecrets(steps: readonly unknown[], index: number) {
 const errorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
-export function createDeploymentWorkflows(
-  includeAws: boolean,
-  ports: DeploymentWorkflowPorts
-) {
+export function createDeploymentWorkflows(ports: DeploymentWorkflowPorts) {
   const generate = createDeploymentTemplates(ports);
-  const files = deployWorkflowFiles(includeAws);
+  const files = deployWorkflowFiles();
   const routesTo = (jobs: Record<string, unknown>[], file: string) =>
     jobs.filter((job) => job.uses === `./.github/workflows/${file}`);
   // A dispatcher committed before AWS has no AWS job. It still deploys Azure,
@@ -349,9 +346,7 @@ export function createDeploymentWorkflows(
     log(
       `Publishing deploy workflow(s) to branch "${branch}": ${missing.join(", ")}`
     );
-    const generated = await generate(environment, ".radius/app.bicep", {
-      includeAws
-    });
+    const generated = await generate(environment, ".radius/app.bicep");
     // Providers first: GitHub rejects a dispatcher that references a missing
     // provider, so a failed provider commit must stop before the dispatcher.
     const ordered = [
@@ -404,9 +399,7 @@ export function createDeploymentWorkflows(
       const branches = [
         ...new Set([defaultBranch, workingBranch.trim()].filter(Boolean))
       ];
-      const generated = await generate(environment, ".radius/app.bicep", {
-        includeAws
-      });
+      const generated = await generate(environment, ".radius/app.bicep");
       const selected = new Set(only.map((file) => file.split("/").pop()));
       const candidates = new Map<string, WorkflowCandidate[]>();
       for (const [file, content] of Object.entries(generated)) {
@@ -449,20 +442,16 @@ export function createDeploymentWorkflows(
       // Azure retains its logged best-effort sync; AWS additionally requires readback below.
       log(errorMessage(error));
     }
-    if (includeAws) {
-      await requireCurrentAwsWorkflows(
-        { provider, files: only, workingBranch },
-        {
-          environmentProvider: () =>
-            ports.environmentProvider(repo, environment),
-          defaultBranch: () => ports.defaultBranch(repo),
-          templates: () =>
-            generate(environment, ".radius/app.bicep", { includeAws }),
-          readFile: (path, branch) => ports.readFile(repo, path, branch),
-          errorMessage
-        }
-      );
-    }
+    await requireCurrentAwsWorkflows(
+      { provider, files: only, workingBranch },
+      {
+        environmentProvider: () => ports.environmentProvider(repo, environment),
+        defaultBranch: () => ports.defaultBranch(repo),
+        templates: () => generate(environment, ".radius/app.bicep"),
+        readFile: (path, branch) => ports.readFile(repo, path, branch),
+        errorMessage
+      }
+    );
     return result;
   }
   return { files, generate, ensureOnBranch, ensureCurrent, verifyAppFileInput };

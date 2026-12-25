@@ -37,40 +37,33 @@ function fixture() {
 }
 
 describe("deployment template bindings", () => {
-  it.each([false, true])(
-    "generates only the enabled provider workflows (AWS %s)",
-    async (includeAws) => {
-      const { generate, readRepositoryFile } = fixture();
-      const generated = await generate("dev", ".radius/custom.bicep", {
-        includeAws
-      });
-      expect(Object.keys(generated)).toEqual(deployWorkflowFiles(includeAws));
-      expect(generated[DEPLOY_DISPATCHER_FILE]).toContain(
-        "dev/.radius/custom.bicep"
-      );
-      expect(generated[DEPLOY_DISPATCHER_FILE]).not.toContain("workflow_run");
-      expect(generated[DEPLOY_DISPATCHER_FILE].includes("  aws:")).toBe(
-        includeAws
-      );
-      expect(
-        readRepositoryFile.mock.calls.some((call) =>
-          call[1].endsWith(DEPLOY_AWS_FILE)
-        )
-      ).toBe(includeAws);
-    }
-  );
+  it("generates the dispatcher and both provider workflows", async () => {
+    const { generate, readRepositoryFile } = fixture();
+    const generated = await generate("dev", ".radius/custom.bicep");
+    expect(Object.keys(generated)).toEqual(deployWorkflowFiles());
+    expect(generated[DEPLOY_DISPATCHER_FILE]).toContain(
+      "dev/.radius/custom.bicep"
+    );
+    expect(generated[DEPLOY_DISPATCHER_FILE]).not.toContain("workflow_run");
+    expect(generated[DEPLOY_DISPATCHER_FILE]).toContain("  aws:");
+    expect(
+      readRepositoryFile.mock.calls.some((call) =>
+        call[1].endsWith(DEPLOY_AWS_FILE)
+      )
+    ).toBe(true);
+  });
 
-  it("uses Azure-only defaults and caches within, but not at, the expiration boundary", async () => {
+  it("caches templates within, but not at, the expiration boundary", async () => {
     const { generate, readRepositoryFile, setTime, ports } = fixture();
     await generate("dev", ".radius/app.bicep");
     setTime(59_999);
     await generate("prod", ".radius/app.bicep");
-    expect(readRepositoryFile).toHaveBeenCalledTimes(2);
+    expect(readRepositoryFile).toHaveBeenCalledTimes(3);
     setTime(60_000);
     await generate("prod", ".radius/app.bicep");
-    expect(readRepositoryFile).toHaveBeenCalledTimes(4);
-    await createDeploymentTemplates(ports)("dev", ".radius/app.bicep");
     expect(readRepositoryFile).toHaveBeenCalledTimes(6);
+    await createDeploymentTemplates(ports)("dev", ".radius/app.bicep");
+    expect(readRepositoryFile).toHaveBeenCalledTimes(9);
   });
 
   it.each([null, "", "  "])(

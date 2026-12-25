@@ -18,7 +18,6 @@ export function createTestDeploymentRuntime(
 ) {
   let sequence = 0;
   return createDeploymentRuntime({
-    awsEnabled: false,
     reserveMutation:
       ports.reserveMutation ??
       createTestMutationClaims().reserveDeploymentMutation,

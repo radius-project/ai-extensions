@@ -211,10 +211,7 @@ function start(
       | "logError"
     >
   > = {},
-  {
-    awsEnabled = true,
-    recoveryNonce
-  }: { awsEnabled?: boolean; recoveryNonce?: string } = {}
+  { recoveryNonce }: { recoveryNonce?: string } = {}
 ): Harness {
   const state: CanvasState = {};
   const runtime = createTestDeploymentRuntime();
@@ -272,7 +269,6 @@ function start(
   const mutations = createTestMutationClaims();
   const awsTrustRepair = createAwsTrustRepairService({
     reserveMutation: mutations.reserveDeploymentMutation,
-    awsEnabled,
     readInstanceState: () => readInstanceState(),
     cloudAuthDriftKind: DEPLOY_CLOUD_AUTH_DRIFT_KIND,
     readEnvironmentTarget: async () => environmentTarget,
@@ -596,7 +592,6 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
     };
     const mutations = createTestMutationClaims();
     const deployment = createProductionDeploymentRuntime({
-      awsEnabled: false,
       reserveMutation: mutations.reserveDeploymentMutation
     });
     const sdk = await createRuntimeSdkHarness({}, (deps) => {
@@ -609,7 +604,6 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
       createExecutor: unexpected,
       resolveDeploymentWith: unexpected,
       onExecutionShutdown: unexpected,
-      awsEnabled: false,
       now: unexpected,
       id: unexpected,
       sleep: unexpected
@@ -638,133 +632,128 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
   });
 
   // A protected default branch that keeps the delete workflows a release
-  // before AWS committed, with the AWS switch on.
+  // before AWS committed.
   it.each(["azure", "aws"] as const)(
-    "deletes only an Azure deployment from pre-AWS workflows through the real loopback binding with AWS on (%s)",
+    "deletes only an Azure deployment from pre-AWS workflows through the real loopback binding (%s)",
     async (provider) => {
-      await withDeleteFixture(
-        async ({ ports, run, workflows }) => {
-          ports.resolveDeploymentWith = () => async () => ({
-            ...deleteFixtureRow,
-            provider
-          });
-          const committed = azureOnlyDeleteWorkflows(workflows);
-          const read = run.getMockImplementation();
-          if (!read) throw new Error("Missing GitHub fixture");
-          const commits: Array<{ branch: string; path: string }> = [];
-          const sent = vi.fn();
-          const answer: typeof read = async (args, options) => {
-            if (args.includes("POST")) {
-              sent(JSON.parse(options?.stdin ?? ""));
-              return {
-                code: 0,
-                stdout: 'HTTP/2 200\n\n{"workflow_run_id":8}',
-                stderr: ""
-              };
-            }
-            const location = args[1]?.split("/contents/")[1]?.split("?")[0];
-            if (location?.startsWith(".github/workflows/")) {
-              const content = committed[location.split("/").pop() ?? ""];
-              return content === undefined ?
-                  { code: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)" }
-                : deleteFixtureResponse(deleteFixtureFile(location, content));
-            }
-            if (args[1]?.includes("/runs?"))
-              return deleteFixtureResponse({
-                total_count: 0,
-                workflow_runs: []
+      await withDeleteFixture(async ({ ports, run, workflows }) => {
+        ports.resolveDeploymentWith = () => async () => ({
+          ...deleteFixtureRow,
+          provider
+        });
+        const committed = azureOnlyDeleteWorkflows(workflows);
+        const read = run.getMockImplementation();
+        if (!read) throw new Error("Missing GitHub fixture");
+        const commits: Array<{ branch: string; path: string }> = [];
+        const sent = vi.fn();
+        const answer: typeof read = async (args, options) => {
+          if (args.includes("POST")) {
+            sent(JSON.parse(options?.stdin ?? ""));
+            return {
+              code: 0,
+              stdout: 'HTTP/2 200\n\n{"workflow_run_id":8}',
+              stderr: ""
+            };
+          }
+          const location = args[1]?.split("/contents/")[1]?.split("?")[0];
+          if (location?.startsWith(".github/workflows/")) {
+            const content = committed[location.split("/").pop() ?? ""];
+            return content === undefined ?
+                { code: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)" }
+              : deleteFixtureResponse(deleteFixtureFile(location, content));
+          }
+          if (args[1]?.includes("/runs?"))
+            return deleteFixtureResponse({
+              total_count: 0,
+              workflow_runs: []
+            });
+          return read(args, options);
+        };
+        run.mockImplementation(async (args, options) => {
+          // The signed workflow commit the protected branch refuses.
+          if (args[1] === "graphql") {
+            const input = JSON.parse(options?.stdin ?? "{}").variables.input;
+            for (const addition of input.fileChanges.additions ?? [])
+              commits.push({
+                branch: input.branch.branchName,
+                path: addition.path
               });
-            return read(args, options);
-          };
-          run.mockImplementation(async (args, options) => {
-            // The signed workflow commit the protected branch refuses.
-            if (args[1] === "graphql") {
-              const input = JSON.parse(options?.stdin ?? "{}").variables.input;
-              for (const addition of input.fileChanges.additions ?? [])
-                commits.push({
-                  branch: input.branch.branchName,
-                  path: addition.path
-                });
-              const message =
-                "protected branch 'main' check failed: Changes must be made through a pull request.";
-              return {
-                code: 1,
-                stdout: JSON.stringify({
-                  data: { createCommitOnBranch: null },
-                  errors: [
-                    {
-                      type: "BRANCH_PROTECTION_RULE_VIOLATION",
-                      path: ["createCommitOnBranch"],
-                      message
-                    }
-                  ]
-                }),
-                stderr: `gh: ${message}`
-              };
-            }
-            const result = await answer(args, options);
-            // Applies the `.object.sha` and `.sha` filters the way gh does.
-            const filter =
-              args.includes("--jq") ?
-                args[args.indexOf("--jq") + 1]
-              : undefined;
-            if (!filter || result.code !== 0) return result;
-            const value = filter
-              .split(".")
-              .filter(Boolean)
-              .reduce<unknown>(
-                (current, key) =>
-                  current && typeof current === "object" ?
-                    (current as Record<string, unknown>)[key]
-                  : undefined,
-                JSON.parse(result.stdout)
-              );
-            if (typeof value !== "string")
-              throw new Error(`Unmodelled --jq ${filter}: ${args.join(" ")}`);
-            return { ...result, stdout: `${value}\n` };
+            const message =
+              "protected branch 'main' check failed: Changes must be made through a pull request.";
+            return {
+              code: 1,
+              stdout: JSON.stringify({
+                data: { createCommitOnBranch: null },
+                errors: [
+                  {
+                    type: "BRANCH_PROTECTION_RULE_VIOLATION",
+                    path: ["createCommitOnBranch"],
+                    message
+                  }
+                ]
+              }),
+              stderr: `gh: ${message}`
+            };
+          }
+          const result = await answer(args, options);
+          // Applies the `.object.sha` and `.sha` filters the way gh does.
+          const filter =
+            args.includes("--jq") ? args[args.indexOf("--jq") + 1] : undefined;
+          if (!filter || result.code !== 0) return result;
+          const value = filter
+            .split(".")
+            .filter(Boolean)
+            .reduce<unknown>(
+              (current, key) =>
+                current && typeof current === "object" ?
+                  (current as Record<string, unknown>)[key]
+                : undefined,
+              JSON.parse(result.stdout)
+            );
+          if (typeof value !== "string")
+            throw new Error(`Unmodelled --jq ${filter}: ${args.join(" ")}`);
+          return { ...result, stdout: `${value}\n` };
+        });
+        start({
+          bindDelete: createApplicationDeleteBinding(ports),
+          readDeleteLogin: ports.readDeleteLogin
+        });
+        const entry = await container!.getOrCreate("panel-a");
+        const response = await post(
+          entry.baseUrl,
+          "/api/delete-deployment",
+          deleteBody({
+            ...deleteFixtureTarget,
+            runUrl: deleteFixtureApproval.runUrl,
+            deleteLogin: deleteFixtureLogin,
+            provider
+          })
+        );
+        if (provider === "azure") {
+          expect(response.status).toBe(200);
+          expect(await response.json()).toEqual({
+            success: true,
+            forced: false,
+            runUrl: `https://github.com/${deleteFixtureTarget.repo}/actions/runs/8`
           });
-          start({
-            bindDelete: createApplicationDeleteBinding(ports),
-            readDeleteLogin: ports.readDeleteLogin
-          });
-          const entry = await container!.getOrCreate("panel-a");
-          const response = await post(
-            entry.baseUrl,
-            "/api/delete-deployment",
-            deleteBody({
-              ...deleteFixtureTarget,
-              runUrl: deleteFixtureApproval.runUrl,
-              deleteLogin: deleteFixtureLogin,
-              provider
+          expect(commits).toEqual([]);
+          expect(sent).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({
+              ref: "refs/heads/main",
+              inputs: expect.objectContaining({ approved_provider: "azure" })
             })
           );
-          if (provider === "azure") {
-            expect(response.status).toBe(200);
-            expect(await response.json()).toEqual({
-              success: true,
-              forced: false,
-              runUrl: `https://github.com/${deleteFixtureTarget.repo}/actions/runs/8`
-            });
-            expect(commits).toEqual([]);
-            expect(sent).toHaveBeenCalledExactlyOnceWith(
-              expect.objectContaining({
-                ref: "refs/heads/main",
-                inputs: expect.objectContaining({ approved_provider: "azure" })
-              })
-            );
-          } else {
-            expect(response.status).not.toBe(200);
-            expect(await response.text()).toContain(
-              "Could not synchronize delete-aws.yml"
-            );
-            expect(commits).toEqual([
-              { branch: "main", path: ".github/workflows/delete-aws.yml" }
-            ]);
-            expect(sent).not.toHaveBeenCalled();
-          }
-        },
-        { awsEnabled: true }
-      );
+        } else {
+          expect(response.status).not.toBe(200);
+          expect(await response.text()).toContain(
+            "Could not synchronize delete-aws.yml"
+          );
+          expect(commits).toEqual([
+            { branch: "main", path: ".github/workflows/delete-aws.yml" }
+          ]);
+          expect(sent).not.toHaveBeenCalled();
+        }
+      });
     }
   );
 
@@ -4289,7 +4278,6 @@ function startDeploy(
   let sequence = 0;
   const runtime = createTestDeploymentRuntime({
     normalizeAppFile: normalizeDeploymentAppFile,
-    awsEnabled: true,
     id: () => String(++sequence),
     reportError: () => {},
     statusBlocksMutation: deploymentStatusBlocksMutation,
@@ -4668,36 +4656,6 @@ describe("POST /api/deploy/repair-aws-trust real-loopback HIT", () => {
     expect(response.status).toBe(409);
     expect(await response.json()).toMatchObject({
       code: "repair-not-applicable"
-    });
-    expect(harness.trustRepairs).toEqual([]);
-  });
-
-  it("refuses Repair while the AWS developer switch is off, changing nothing", async () => {
-    const harness = start({}, { awsEnabled: false });
-    failedSignIn(harness.state);
-    harness.setEnvironmentTarget({
-      provider: "aws",
-      clientId: "",
-      tenantId: "",
-      repoId: 0,
-      roleArn: ROLE_ARN,
-      trustSubjects: [],
-      region: "",
-      cluster: ""
-    });
-    const entry = await container!.getOrCreate("panel-a");
-
-    const response = await post(
-      entry.baseUrl,
-      "/api/deploy/repair-aws-trust",
-      JSON.stringify({ generation: 3 })
-    );
-
-    expect(response.status).toBe(400);
-    expect(await response.json()).toEqual({
-      code: "provider-unsupported",
-      error:
-        "AWS environments aren't supported yet, so Radius repaired nothing."
     });
     expect(harness.trustRepairs).toEqual([]);
   });
@@ -5273,7 +5231,7 @@ describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
           return {};
         }
       });
-      const workflows = createDeploymentWorkflows(false, {
+      const workflows = createDeploymentWorkflows({
         readRepositoryFile: unexpected,
         now: () => 0,
         ghOrThrow: unexpected,

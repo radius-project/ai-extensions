@@ -121,7 +121,6 @@ export async function rollbackAwsSetupArtifacts(
   operation: Operation,
   {
     attempt,
-    awsEnabled,
     selected,
     access,
     steps,
@@ -129,8 +128,6 @@ export async function rollbackAwsSetupArtifacts(
     isStopped
   }: {
     attempt: number;
-    // The AWS developer switch. While it is off Radius runs no AWS command.
-    awsEnabled: boolean;
     selected: readonly SelectedTarget[];
     access: Pick<AwsEnvironmentAccess<unknown>, "rollback">;
     steps: string[];
@@ -177,16 +174,6 @@ export async function rollbackAwsSetupArtifacts(
       steps.push(`⚠️ ${entry.detail}`);
     }
   };
-  if (!awsEnabled) {
-    for (const target of targets) {
-      result(target, {
-        key: target.key,
-        outcome: "warning",
-        detail: `AWS environments are turned off, so Radius did not remove ${target.label}.`
-      });
-    }
-    return { attempted: true, results, warnings };
-  }
   const context = operation.context;
   const environment =
     (

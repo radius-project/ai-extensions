@@ -59,11 +59,7 @@ describe("generated workflow trust policy", () => {
     check(provider);
     check(dispatcher, "dispatcher", [DEPLOY_AZURE_FILE]);
     check(verify, "verify");
-    expect(deployWorkflowFiles(false)).toEqual([
-      DEPLOY_DISPATCHER_FILE,
-      DEPLOY_AZURE_FILE
-    ]);
-    expect(deployWorkflowFiles(true)).toEqual([
+    expect(deployWorkflowFiles()).toEqual([
       DEPLOY_DISPATCHER_FILE,
       DEPLOY_AZURE_FILE,
       DEPLOY_AWS_FILE
