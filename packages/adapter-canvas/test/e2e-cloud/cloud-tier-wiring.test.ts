@@ -13,6 +13,7 @@ import chromiumConfig from "../../playwright.config.js";
 import reliabilityConfig from "../../vitest.reliability.config.js";
 import vitestConfig from "../../vitest.config.js";
 import {
+  AWS_FORCE_DELETE_CASE_ENV,
   AWS_RECIPE_STAGE_ENV,
   AWS_S3_CASE_ENV,
   resolveAwsJourneyProfile
@@ -216,11 +217,13 @@ describe("the cloud Playwright config for AWS", () => {
   async function loadConfig(
     cloud: string,
     recipeStage = "",
-    s3Case = ""
+    s3Case = "",
+    forceDeleteCase = ""
   ): Promise<typeof cloudConfig> {
     vi.stubEnv(CLOUD_E2E_CLOUD_ENV, cloud);
     vi.stubEnv(AWS_RECIPE_STAGE_ENV, recipeStage);
     vi.stubEnv(AWS_S3_CASE_ENV, s3Case);
+    vi.stubEnv(AWS_FORCE_DELETE_CASE_ENV, forceDeleteCase);
     vi.resetModules();
     return (await import("../../playwright.cloud.config.js")).default;
   }
@@ -245,13 +248,19 @@ describe("the cloud Playwright config for AWS", () => {
   });
 
   it.each([
-    ["off", "off", "baseline"],
-    ["on", "off", "recipes"],
-    ["on", "on", "s3-case"]
+    ["off", "off", "off", "baseline"],
+    ["on", "off", "off", "recipes"],
+    ["on", "on", "off", "s3-case"],
+    ["on", "off", "on", "force-delete-case"]
   ] as const)(
-    "takes the budget of the profile the run asks for (recipe stage %s, S3 case %s)",
-    async (recipeStage, s3Case, profile) => {
-      const config = await loadConfig("aws", recipeStage, s3Case);
+    "takes the budget of the profile the run asks for (recipe stage %s, S3 case %s, force-delete case %s)",
+    async (recipeStage, s3Case, forceDeleteCase, profile) => {
+      const config = await loadConfig(
+        "aws",
+        recipeStage,
+        s3Case,
+        forceDeleteCase
+      );
       expect(config.globalTimeout).toBe(awsSuiteTimeoutMs(profile));
       expect(config.timeout).toBe(
         Math.max(
@@ -274,15 +283,18 @@ describe("the cloud Playwright config for AWS", () => {
   });
 
   it.each([
-    ["true", "", AWS_RECIPE_STAGE_ENV],
-    ["on", "yes", AWS_S3_CASE_ENV],
-    ["off", "on", AWS_S3_CASE_ENV]
+    ["true", "", "", AWS_RECIPE_STAGE_ENV],
+    ["on", "yes", "", AWS_S3_CASE_ENV],
+    ["off", "on", "", AWS_S3_CASE_ENV],
+    ["on", "", "yes", AWS_FORCE_DELETE_CASE_ENV],
+    ["off", "", "on", AWS_FORCE_DELETE_CASE_ENV],
+    ["on", "on", "on", AWS_FORCE_DELETE_CASE_ENV]
   ])(
-    "fails to load for recipe stage %j and S3 case %j instead of running another profile",
-    async (recipeStage, s3Case, named) => {
-      await expect(loadConfig("aws", recipeStage, s3Case)).rejects.toThrow(
-        named
-      );
+    "fails to load for recipe stage %j, S3 case %j, and force-delete case %j instead of running another profile",
+    async (recipeStage, s3Case, forceDeleteCase, named) => {
+      await expect(
+        loadConfig("aws", recipeStage, s3Case, forceDeleteCase)
+      ).rejects.toThrow(named);
     }
   );
 

@@ -156,6 +156,10 @@ function harness(
       (_state, _repo, _branch, _token, _revision, handoff) => handoff
     ),
     cancelManaged: vi.fn(),
+    retireAbandonedManaged: vi.fn(),
+    modelingIdle: vi.fn(async () => {
+      throw new Error("Unexpected idle probe.");
+    }),
     retireIfSourceChanged: vi.fn(async () => {}),
     currentManaged: vi.fn(() => undefined),
     resolveContext,
@@ -706,6 +710,71 @@ describe("createAppModelHandoff", () => {
     expect(sent).toHaveLength(2);
   });
 
+  describe("when the user asks again while a run is registered", () => {
+    function registeredRun(liveActivity: () => boolean) {
+      let active: ReturnType<AppModelHandoffDependencies["currentManaged"]>;
+      const beginManaged = vi.fn<AppModelHandoffDependencies["beginManaged"]>(
+        (_state, _repo, _branch, token, _revision, handoff) => {
+          active = { token, mode: "missing", branch: "main" };
+          return handoff;
+        }
+      );
+      const retireAbandonedManaged = vi.fn((token: string) => {
+        if (active?.token === token) active = undefined;
+      });
+      const h = harness({
+        beginManaged,
+        retireAbandonedManaged,
+        statuses: { main: modelStatus("a/b", "main", { status: "missing" }) },
+        currentManaged: () => active,
+        modelingInFlight: vi.fn(async () => liveActivity()),
+        modelingIdle: vi.fn(async () => !liveActivity())
+      });
+      const request = {
+        repo: "a/b",
+        branches: ["main"],
+        page: "graph",
+        state: { canvasInstanceId: "model-panel", workspacePath: "/workspace" }
+      };
+      return { ...h, beginManaged, retireAbandonedManaged, request };
+    }
+
+    it("retires a run that finished without a model and sends the new request", async () => {
+      const h = registeredRun(() => false);
+      await h.handOff({ ...h.request, userRequested: true });
+      expect(h.sent).toHaveLength(1);
+      h.advance(
+        GRAPH_APP_BICEP_MAX_WAIT_MS + MISSING_MODEL_HANDOFF_CLAIM_TTL_MS
+      );
+
+      await h.handOff({ ...h.request, userRequested: true });
+
+      expect(h.retireAbandonedManaged).toHaveBeenCalledOnce();
+      expect(h.beginManaged).toHaveBeenCalledTimes(2);
+      expect(h.sent).toHaveLength(2);
+    });
+
+    it.each([
+      ["while it is still working", true, true],
+      ["unless the user asked", false, false]
+    ])("keeps the registered run %s", async (_case, live, userRequested) => {
+      let started = false;
+      const h = registeredRun(() => started && live);
+      await h.handOff({ ...h.request, userRequested: true });
+      // The run now shows file activity in its staging directory.
+      started = true;
+      h.advance(
+        GRAPH_APP_BICEP_MAX_WAIT_MS + MISSING_MODEL_HANDOFF_CLAIM_TTL_MS
+      );
+
+      await h.handOff({ ...h.request, userRequested });
+
+      expect(h.retireAbandonedManaged).not.toHaveBeenCalled();
+      expect(h.beginManaged).toHaveBeenCalledOnce();
+      expect(h.sent).toHaveLength(1);
+    });
+  });
+
   it("does not stage into a different checkout after the saved revision read", async () => {
     const reading = createDeferred<void>();
     const revision = createDeferred<string>();
@@ -1162,6 +1231,91 @@ describe("createAppModelHandoff", () => {
     expect(sent[0].prompt).toContain(SKILL_HANDOFF);
     expect(sent[0].prompt).toContain("`feat`");
     expect(sent[0].displayPrompt).toContain("Generating the application model");
+  });
+
+  describe("reports the turn the user asked for once it is sent", () => {
+    const missing = {
+      statuses: { main: modelStatus("a/b", "main", { status: "missing" }) }
+    };
+
+    it("after the modeling prompt is sent", async () => {
+      const onAuthoringSent = vi.fn();
+      const { handOff, sent } = harness(missing);
+
+      await handOff({
+        repo: "a/b",
+        branches: ["main"],
+        page: "graph",
+        state: { canvasInstanceId: "model-panel" },
+        onAuthoringSent
+      });
+
+      expect(sent).toHaveLength(1);
+      expect(onAuthoringSent).toHaveBeenCalledOnce();
+    });
+
+    it("not when the prompt cannot be sent", async () => {
+      const onAuthoringSent = vi.fn();
+      const { handOff } = harness({
+        ...missing,
+        send: async () => {
+          throw new Error("session closed");
+        }
+      });
+
+      await expect(
+        handOff({
+          repo: "a/b",
+          branches: ["main"],
+          page: "graph",
+          onAuthoringSent
+        })
+      ).rejects.toThrow("session closed");
+      expect(onAuthoringSent).not.toHaveBeenCalled();
+    });
+
+    it("after a missing-Node notice is sent, but not when it is suppressed", async () => {
+      const onAuthoringSent = vi.fn();
+      const { handOff, sent } = harness({
+        ...missing,
+        skillHandoff: async () => NODE_UNAVAILABLE_HANDOFF
+      });
+      const request = {
+        repo: "a/b",
+        branches: ["main"],
+        page: "graph",
+        state: { canvasInstanceId: "model-panel" },
+        onAuthoringSent
+      };
+
+      await handOff(request);
+      await handOff(request);
+
+      expect(sent).toHaveLength(1);
+      expect(onAuthoringSent).toHaveBeenCalledOnce();
+    });
+  });
+
+  it("does not author a model that disappeared before a drift check read it", async () => {
+    const state: CanvasState = {};
+    const { handOff, sent, announced } = harness({
+      statuses: { feat: modelStatus("a/b", "feat", { status: "missing" }) }
+    });
+
+    await handOff({
+      repo: "a/b",
+      branches: ["feat"],
+      page: "graph",
+      state,
+      freshnessOnly: true
+    });
+
+    expect(sent).toEqual([]);
+    expect(announced).toEqual([]);
+    expect(state.appBicepHandoffKeys).toBeUndefined();
+
+    await handOff({ repo: "a/b", branches: ["feat"], page: "graph", state });
+    expect(sent).toHaveLength(1);
   });
 
   it.each([

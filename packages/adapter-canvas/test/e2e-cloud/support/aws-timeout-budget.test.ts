@@ -3,12 +3,17 @@ import { describe, expect, it } from "vitest";
 import { PROBE_POOL_CAPS } from "./aws-connection-probe.js";
 import {
   AWS_JOURNEY_PROFILES,
-  awsRunsFailedDeploy
+  awsRunsFailedDeploy,
+  awsRunsFixedRedeploy,
+  awsRunsForceDelete
 } from "./aws-journey-profile.js";
 import {
   AWS_BLOCKED_DELETE_STAGE_MEASURED_MS,
   AWS_CONNECTION_CHECK_SERVICES,
   AWS_FAILED_DEPLOY_TIMEOUTS_MS,
+  AWS_FIXED_REDEPLOY_TIMEOUTS_MS,
+  AWS_FORCE_DELETE_CASE_TIMEOUTS_MS,
+  AWS_FORCE_DELETE_TIMEOUTS_MS,
   AWS_HOOK_TIMEOUT_MS,
   AWS_IAM_PROBE_RUN_TIMEOUT_MS,
   AWS_NODE_GROUP_START_TIMEOUT_MS,
@@ -38,15 +43,21 @@ describe("AWS Cloud E2E time budget", () => {
     expect(awsStageTimeouts("baseline")).toBe(AWS_STAGE_TIMEOUTS_MS);
     expect(awsStageTimeouts("recipes")).toBe(AWS_RECIPE_STAGE_TIMEOUTS_MS);
     expect(awsStageTimeouts("s3-case")).toBe(AWS_S3_CASE_TIMEOUTS_MS);
+    expect(awsStageTimeouts("force-delete-case")).toBe(
+      AWS_FORCE_DELETE_CASE_TIMEOUTS_MS
+    );
   });
 
-  it("has the same stages with and without the recipe stage, and in the S3 case drops the failed deploy and adds the blocked delete", () => {
+  const FAILED_DEPLOY = Object.keys(AWS_FAILED_DEPLOY_TIMEOUTS_MS);
+  const FIXED_REDEPLOY = Object.keys(AWS_FIXED_REDEPLOY_TIMEOUTS_MS);
+  const FORCE_DELETE = Object.keys(AWS_FORCE_DELETE_TIMEOUTS_MS);
+
+  it("has the same stages with and without the recipe stage, and in the S3 case drops the failed deploy and its recovery and adds the blocked delete", () => {
     const stages = Object.keys(AWS_STAGE_TIMEOUTS_MS);
     expect(stages).toHaveLength(12);
     expect(Object.keys(AWS_RECIPE_STAGE_TIMEOUTS_MS)).toEqual(stages);
-    const failedDeploy = Object.keys(AWS_FAILED_DEPLOY_TIMEOUTS_MS);
     const withoutFailedDeploy = stages.filter(
-      (stage) => !failedDeploy.includes(stage)
+      (stage) => ![...FAILED_DEPLOY, ...FIXED_REDEPLOY].includes(stage)
     );
     expect(Object.keys(AWS_S3_CASE_TIMEOUTS_MS)).toEqual([
       ...withoutFailedDeploy.slice(
@@ -60,25 +71,44 @@ describe("AWS Cloud E2E time budget", () => {
     ]);
   });
 
+  it("has the recipe stage's stages in the force-delete case, with the refused and forced deletes in place of the fixed redeploy", () => {
+    expect(Object.keys(AWS_FORCE_DELETE_CASE_TIMEOUTS_MS)).toEqual(
+      Object.keys(AWS_RECIPE_STAGE_TIMEOUTS_MS).flatMap((stage) =>
+        FIXED_REDEPLOY.includes(stage) ? FORCE_DELETE : [stage]
+      )
+    );
+  });
+
   it.each(AWS_JOURNEY_PROFILES)(
-    "counts the failed-deploy stages in the %s limits only when it runs them, right after the second environment",
+    "counts the failed deploy and its one recovery in the %s limits only when it runs them, right after the second environment",
     (profile) => {
       const limits = awsStageTimeouts(profile);
       const stages = Object.keys(limits);
-      const failedDeploy = Object.keys(AWS_FAILED_DEPLOY_TIMEOUTS_MS);
-      if (!awsRunsFailedDeploy(profile)) {
-        expect(stages.filter((stage) => failedDeploy.includes(stage))).toEqual(
-          []
-        );
-        return;
-      }
-      const after = stages.indexOf("createSecondEnvironment") + 1;
-      expect(stages.slice(after, after + failedDeploy.length)).toEqual(
-        failedDeploy
+      const optional = [...FAILED_DEPLOY, ...FIXED_REDEPLOY, ...FORCE_DELETE];
+      const expected = [
+        ...(awsRunsFailedDeploy(profile) ? FAILED_DEPLOY : []),
+        ...(awsRunsFixedRedeploy(profile) ? FIXED_REDEPLOY : []),
+        ...(awsRunsForceDelete(profile) ? FORCE_DELETE : [])
+      ];
+      expect(stages.filter((stage) => optional.includes(stage))).toEqual(
+        expected
       );
-      expect(limits).toMatchObject(AWS_FAILED_DEPLOY_TIMEOUTS_MS);
+      const after = stages.indexOf("createSecondEnvironment") + 1;
+      expect(stages.slice(after, after + expected.length)).toEqual(expected);
+      if (awsRunsFailedDeploy(profile))
+        expect(limits).toMatchObject(AWS_FAILED_DEPLOY_TIMEOUTS_MS);
+      if (awsRunsFixedRedeploy(profile))
+        expect(limits).toMatchObject(AWS_FIXED_REDEPLOY_TIMEOUTS_MS);
+      if (awsRunsForceDelete(profile))
+        expect(limits).toMatchObject(AWS_FORCE_DELETE_TIMEOUTS_MS);
     }
   );
+
+  it("costs the force-delete case no more than the recipe stage, so the job's worst case doesn't grow", () => {
+    expect(
+      awsSerialTestTimeoutBudgetMs("force-delete-case")
+    ).toBeLessThanOrEqual(awsSerialTestTimeoutBudgetMs("recipes"));
+  });
 
   it.each(AWS_JOURNEY_PROFILES)(
     "sums the %s stages and the teardown into the suite, within the design's AWS share",
@@ -222,7 +252,8 @@ describe("AWS Cloud E2E time budget", () => {
     // MySQL x2, PostgreSQL, SQL Server, Redis, MongoDB, RabbitMQ, and Search,
     // plus the app role and deny-all Jobs on the default pool.
     ["recipes", 8, 2],
-    ["s3-case", 8, 2]
+    ["s3-case", 8, 2],
+    ["force-delete-case", 8, 2]
   ] as const)(
     "fits the %s connection check's waves of probes, at most the cap on each pool",
     (profile, services, awsJobs) => {

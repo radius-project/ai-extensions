@@ -3395,10 +3395,13 @@ describe("TL-11 permanent modeling failure through the assembled runtime", () =>
             handoffEntry,
             repo,
             branches,
-            handoffPage,
-            progressView,
-            isCurrent,
-            environmentKey
+            {
+              page: handoffPage,
+              progressView,
+              isCurrent,
+              environmentKey,
+              authorMissingModel
+            }
           ) => {
             handoffs.push(
               Promise.resolve(
@@ -3409,7 +3412,8 @@ describe("TL-11 permanent modeling failure through the assembled runtime", () =>
                   progressView,
                   state: handoffEntry?.state,
                   isCurrent,
-                  environmentKey
+                  environmentKey,
+                  freshnessOnly: authorMissingModel !== true
                 })
               )
             );
@@ -3424,6 +3428,7 @@ describe("TL-11 permanent modeling failure through the assembled runtime", () =>
           listBranchPaths: () => Promise.resolve(["Dockerfile"]),
           observeModelingRun: () => Promise.resolve(null),
           isAuthoringCancelled: async () => false,
+          modelingInFlight: async () => false,
           readBranchSourceRevision: () => Promise.resolve("workspace:source-1"),
           prepareSourceRefResources,
           setSourceRefResources,
@@ -3452,7 +3457,10 @@ describe("TL-11 permanent modeling failure through the assembled runtime", () =>
           await workflows[workflow]({ instanceId: "radius-panel", body });
         });
 
-        await workflows[workflow]({ instanceId: "radius-panel", body });
+        await workflows[workflow]({
+          instanceId: "radius-panel",
+          body: JSON.stringify({ ...request, generateModel: true })
+        });
         await handoffs[0];
 
         expect(polled).toBe(true);

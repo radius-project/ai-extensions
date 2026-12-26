@@ -139,6 +139,8 @@ export interface PlanState {
   // A plan request failed and the primary button offers Refresh instead of
   // Deploy Application.
   retryRecommended: boolean;
+  // The branch has no application model, so the retry offers Generate model.
+  retryGeneratesModel: boolean;
   environmentStatuses: Record<string, string>;
   deploymentStatuses: Record<string, string>;
 }
@@ -146,6 +148,9 @@ export interface PlanState {
 export const PLAN_RETRY_LABEL = "Refresh";
 export const PLAN_RETRY_TITLE =
   "The planned deployment could not be generated. Click Refresh to try again.";
+export const PLAN_GENERATE_LABEL = "Generate model";
+export const PLAN_GENERATE_TITLE =
+  "The branch has no application model. Click Generate model to create one with Copilot.";
 
 export function createPlanState(): PlanState {
   return {
@@ -157,6 +162,7 @@ export function createPlanState(): PlanState {
     planPending: false,
     requestFailed: false,
     retryRecommended: false,
+    retryGeneratesModel: false,
     environmentStatuses: {},
     deploymentStatuses: {}
   };
@@ -1000,9 +1006,13 @@ export function applyPlanEnvState(
     } else if (hasEnv && state.retryRecommended) {
       // The retry stays disabled while its own request is pending.
       button.dataset.mode = "retry";
-      button.textContent = PLAN_RETRY_LABEL;
+      button.textContent =
+        state.retryGeneratesModel ? PLAN_GENERATE_LABEL : PLAN_RETRY_LABEL;
       button.disabled = state.planPending;
-      button.setAttribute("title", PLAN_RETRY_TITLE);
+      button.setAttribute(
+        "title",
+        state.retryGeneratesModel ? PLAN_GENERATE_TITLE : PLAN_RETRY_TITLE
+      );
     } else if (hasEnv) {
       button.dataset.mode = "deploy";
       button.textContent = "Deploy Application";
@@ -1074,7 +1084,9 @@ export function applyPlanEnvState(
         " Application, branch, and environment selections are still loading, so deployment planning is temporarily unavailable.";
     } else if (hasEnv && state.retryRecommended) {
       hint.textContent =
-        ' The planned deployment could not be generated. To try again, click "Refresh".';
+        state.retryGeneratesModel ?
+          ' The branch has no application model. To create one with Copilot, click "Generate model".'
+        : ' The planned deployment could not be generated. To try again, click "Refresh".';
     } else if (hasEnv) {
       const appName = application || "this application";
       const envName = environment || "the selected environment";

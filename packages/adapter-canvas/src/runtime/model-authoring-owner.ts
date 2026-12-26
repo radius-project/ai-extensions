@@ -277,6 +277,17 @@ export function createModelAuthoringOwner(ports: {
       const request = requests.get(token);
       if (request && !request.promoted) settle(request);
     },
+    // Retire a run the user asked to replace, unless it is publishing a model.
+    retireAbandoned(token: string) {
+      const request = requests.get(token);
+      if (
+        request &&
+        !request.promoted &&
+        !request.finalizing &&
+        request.publications.size === 0
+      )
+        settle(request);
+    },
     retireStale(token: string) {
       const request = requests.get(token);
       if (request && !request.promoted && !request.current()) settle(request);

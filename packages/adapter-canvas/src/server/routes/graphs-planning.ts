@@ -35,7 +35,10 @@ import {
 import type { WorkflowObservationScope } from "../services/workflow-observation-scope.js";
 import type { DeployProgress } from "../../deploy-artifacts.js";
 import { expireGraphProgressWait } from "../../shared.js";
-import { evaluateAppBicepWait } from "../../graph-progress-contract.js";
+import {
+  appModelMissingMessage,
+  evaluateAppBicepWait
+} from "../../graph-progress-contract.js";
 import { captureSourceRefSelection } from "../../source-refs.js";
 import type {
   GraphRepairAttempt,
@@ -1008,22 +1011,11 @@ export async function handleLoadGraphStream(
         });
         return;
       }
-      dependencies.triggerAppBicepHandoff(
-        entry,
-        repo,
-        branch,
-        isCurrentSelection
-      );
-      // Deliberately outside the terminal-failure contract that the JSON
-      // load-graph/plan-graph routes implement: this stream has no restartWait,
-      // so every connection is a fresh explicit open with no way to distinguish
-      // a user retry from an automatic one. The shipped browser does not use
-      // this route. Do not wire it to a polling client without first teaching it
-      // to honour a recorded appModelAuthoringFailure, or a permanently failed
-      // model will request generation on every reconnect.
+      // Modeling starts only when the user asks for it, and this stream cannot
+      // tell a user request from a reconnect. It reports the missing model and
+      // leaves generation to the JSON load-graph route's Generate model action.
       sendDone({
-        error: `Copilot is generating .radius/app.bicep with the Radius app-model skill.`,
-        needsAppBicep: true,
+        modelMissing: appModelMissingMessage(repo, branch),
         repo,
         branch
       });

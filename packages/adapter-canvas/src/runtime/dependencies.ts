@@ -184,6 +184,11 @@ export interface HostCallbackDependencies {
     isCancelled(
       input: import("./app-model-handoff.js").CancelledAuthoringQuery
     ): Promise<boolean>;
+    modelingInFlight(
+      state: CanvasState,
+      repo: string,
+      branches: readonly string[]
+    ): Promise<boolean>;
   }): void;
   setAppBicepHandoff(
     fn: (input: {
@@ -194,6 +199,8 @@ export interface HostCallbackDependencies {
       isCurrent?: () => boolean;
       environmentKey?: string;
       userRequested?: boolean;
+      freshnessOnly?: boolean;
+      onAuthoringSent?: () => void;
       // The canvas instance's state, so the runtime resolves each branch's model
       // against the same workspace context the route rendered from and can
       // deduplicate against this panel's last handoff.
@@ -302,7 +309,8 @@ export interface AppModelDependencies {
   // an interrupted run can leave its staging directory behind.
   modelingRunLastActivityAtMs(
     workspacePath: string | null | undefined,
-    liveManagedStage?: string
+    liveManagedStage?: string,
+    strict?: boolean
   ): Promise<number | null>;
   // Repo-relative file read from the local worktree, when the selection is it.
   fetchWorkspaceFile(

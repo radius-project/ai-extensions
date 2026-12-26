@@ -86,6 +86,7 @@ import type {
   GraphProgressView,
   GraphView
 } from "./shared.js";
+import { deployedAppModelMissingMessage } from "./graph-progress-contract.js";
 
 const GH_COMMAND_PRESENTATION = resolveGhCommandPresentation();
 import {
@@ -216,6 +217,7 @@ import {
 } from "./server/routes/graphs-planning.js";
 import { createGraphsPlanningWritesRoutes } from "./server/routes/graphs-planning-writes.js";
 import { createGraphPlanningWorkflows } from "./server/routes/graph-workflows.js";
+import type { AppBicepHandoffOptions } from "./server/routes/graph-workflows.js";
 import { createGraphPipeline } from "./server/routes/graph-pipeline.js";
 import {
   beginGraphRepairAttempt,
@@ -308,6 +310,10 @@ interface AppBicepHandoffInput {
   isCurrent?: () => boolean;
   environmentKey?: string;
   userRequested?: boolean;
+  // Set when the route rendered a model and only wants it checked for drift.
+  // A model that is gone by the time the runtime reads it must not be authored.
+  freshnessOnly?: boolean;
+  onAuthoringSent?: () => void;
 }
 
 export interface DeployRepairHandoffInput {
@@ -806,9 +812,9 @@ async function ensureWorkflowsCurrent(
 }
 
 // no access to the SDK `session`, so when a graph/generate route finds no
-// app.bicep it delegates through this hook, which injects a user turn asking the
-// agent to run the radius-app-model skill. This is what makes branch/repo
-// selection (not just canvas open) trigger generation automatically.
+// app.bicep and the user selected Generate model, it delegates through this
+// hook, which injects a user turn asking the agent to run the radius-app-model
+// skill.
 let appBicepHandoff: AppBicepHandoff | null = null;
 export function setAppBicepHandoff(fn: AppBicepHandoff | null): void {
   appBicepHandoff = fn;
@@ -978,12 +984,16 @@ function triggerAppBicepHandoff(
   entry: { state: CanvasState } | undefined,
   repo: string,
   branches: string | string[],
-  page: string,
-  progressView: GraphProgressView = page === "graph-diff" ? "diff" : "graph",
-  isCurrent?: () => boolean,
-  environmentKey?: string,
-  onFailure?: (message: string) => void,
-  userRequested?: boolean
+  {
+    page,
+    progressView,
+    isCurrent,
+    environmentKey,
+    onFailure,
+    userRequested,
+    authorMissingModel,
+    onAuthoringSent
+  }: AppBicepHandoffOptions
 ): void {
   const handoff = appBicepHandoff;
   if (!handoff || !repo) return;
@@ -1000,7 +1010,10 @@ function triggerAppBicepHandoff(
         state: entry?.state,
         isCurrent,
         environmentKey,
-        ...(userRequested === undefined ? {} : { userRequested })
+        ...(userRequested === undefined ? {} : { userRequested }),
+        // Always explicit, so the runtime authors only on this opt-in.
+        freshnessOnly: authorMissingModel !== true,
+        onAuthoringSent
       })
     )
     .catch((error: unknown) => {
@@ -2210,7 +2223,11 @@ export function createProductionCanvasServerRuntime(
     isCurrentSourceRef: (entry, expectedToken) =>
       isCurrentSourceRefToken(entry.state, "graph", expectedToken),
     triggerAppBicepHandoff: (entry, repo, branch, isCurrent) =>
-      triggerAppBicepHandoff(entry, repo, branch, "graph", "graph", isCurrent),
+      triggerAppBicepHandoff(entry, repo, branch, {
+        page: "graph",
+        progressView: "graph",
+        isCurrent
+      }),
     triggerGraphRepairHandoff: (entry, request) =>
       triggerGraphRepairHandoff(entry, request),
     clearGraphRepairAttempt: (entry) =>
@@ -2286,6 +2303,9 @@ export function createProductionCanvasServerRuntime(
       observeModelingRun: observeServerWorkspaceModelingRun,
       isAuthoringCancelled: (input) =>
         authoringLifecycle?.isCancelled(input) ?? Promise.resolve(false),
+      modelingInFlight: (state, repo, branches) =>
+        authoringLifecycle?.modelingInFlight(state, repo, branches) ??
+        Promise.resolve(false),
       readBranchSourceRevision: (entry, repo, branch) =>
         readSelectedSourceRevision(entry.state, repo, branch, {
           isWorkspaceSelection,
@@ -2316,7 +2336,17 @@ export function createProductionCanvasServerRuntime(
         instanceId,
         body: JSON.stringify({ repo, branch, refresh: true })
       });
-      const workflowError = optionalString(outcome.payload.error);
+      // A missing model is not an error for the graph view, but the Deployed
+      // view has no topology to project without one, so it says so rather
+      // than reporting an empty deployment.
+      const workflowError =
+        optionalString(outcome.payload.error) ||
+        (optionalString(outcome.payload.modelMissing) &&
+          // The workflow may have followed a renamed worktree branch.
+          deployedAppModelMissingMessage(
+            repo,
+            optionalString(outcome.payload.branch) || branch
+          ));
       return {
         status: outcome.status,
         retry: outcome.payload.needsAppBicep === true,

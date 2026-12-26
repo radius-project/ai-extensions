@@ -18,6 +18,7 @@ import { NOOP_TEARDOWN } from "../lifecycle.js";
 import type { BrowserTeardown } from "../lifecycle.js";
 import type { BrowserContext, HttpResponse } from "../ports.js";
 import { PLANNED_GRAPH_STATE_ID } from "../../pages/browser-state-ids.js";
+import { MODEL_MISSING_RECHECK_MS } from "./model-arrival-watch.js";
 import {
   initializePlannedGraphPage as initializePlannedGraphPageEntry,
   PLAN_DEBOUNCE_MS,
@@ -26,6 +27,8 @@ import {
 } from "./planned-graph-page.js";
 import {
   DEPLOYMENTS_PATH,
+  PLAN_GENERATE_LABEL,
+  PLAN_GENERATE_TITLE,
   PLAN_RETRY_LABEL,
   PLAN_RETRY_TITLE
 } from "../repositories.js";
@@ -209,6 +212,214 @@ describe("initializePlannedGraphPage", () => {
     expect(bodies[2]).not.toHaveProperty("retryModeling");
     teardown();
     expect(button.listenerCount()).toBe(0);
+  });
+
+  describe("a branch with no model", () => {
+    const missing =
+      "No application model exists for octo/app on branch feature. Select Generate model to create one with Copilot.";
+
+    it("offers Generate model and requests modeling only when it is clicked", async () => {
+      const { browser, button, hint, status, wrapper } = fixture();
+      const bodies: Record<string, unknown>[] = [];
+      browser.net.handle("/api/plan-graph", (init) => {
+        const body = JSON.parse(String(init?.body));
+        bodies.push(body);
+        return jsonResponse(
+          body.generateModel || bodies.length > 4 ?
+            { needsAppBicep: true }
+          : { modelMissing: missing, repo: "octo/app", branch: "feature" }
+        );
+      });
+      const setError = vi.fn();
+      const teardown = initializePlannedGraphPage(
+        browser.context,
+        globals({ radiusSetGraphError: setError })
+      );
+      await settle(browser);
+
+      expect(bodies[0]).not.toHaveProperty("retryModeling");
+      expect(status.textContent).toBe(missing);
+      expect(status.className).toBe("status info");
+      expect(setError).not.toHaveBeenCalled();
+      expect(wrapper.innerHTML).toBe('<div id="graph-container"></div>');
+      expect(button.dataset.mode).toBe("retry");
+      expect(button.textContent).toBe(PLAN_GENERATE_LABEL);
+      expect(button.getAttribute("title")).toBe(PLAN_GENERATE_TITLE);
+      expect(hint.textContent).toContain('click "Generate model"');
+      const probes: unknown[] = [];
+      browser.net.handle("/api/load-graph", (init) => {
+        probes.push(JSON.parse(String(init?.body)));
+        return jsonResponse({ modelMissing: missing });
+      });
+      for (let check = 0; check < 3; check++) {
+        browser.clock.tick(MODEL_MISSING_RECHECK_MS);
+        await settle(browser);
+      }
+      // The quiet checks are read-only and leave the offer in place.
+      expect(bodies).toHaveLength(1);
+      expect(probes).toEqual([
+        {
+          repo: "octo/app",
+          branch: "feature",
+          probeModel: true
+        },
+        {
+          repo: "octo/app",
+          branch: "feature",
+          probeModel: true
+        },
+        {
+          repo: "octo/app",
+          branch: "feature",
+          probeModel: true
+        }
+      ]);
+      expect(button.textContent).toBe(PLAN_GENERATE_LABEL);
+
+      button.dispatch("click");
+      await settle(browser);
+      expect(bodies[1]).toMatchObject({ generateModel: true });
+      expect(bodies[1]).not.toHaveProperty("retryModeling");
+      expect(button.dataset.mode).not.toBe("retry");
+      browser.clock.tick(PLAN_RETRY_MS);
+      await settle(browser);
+      expect(bodies[2]).not.toHaveProperty("retryModeling");
+      expect(probes).toHaveLength(3);
+      teardown();
+    });
+
+    it.each([
+      ["no plan on screen", [] as unknown[], false],
+      ["a cached plan on screen", [{ id: "app/old" }], true]
+    ])(
+      "plans a model saved from chat with %s without Generate model",
+      async (_case, resources, refresh) => {
+        const { browser, status } = fixture({ resources });
+        const bodies: Record<string, unknown>[] = [];
+        browser.net.handle("/api/plan-graph", (init) => {
+          bodies.push(JSON.parse(String(init?.body)));
+          return jsonResponse(
+            bodies.length === 1 ? { modelMissing: missing } : { reload: true }
+          );
+        });
+        const probes: unknown[] = [];
+        browser.net.handle("/api/load-graph", (init) => {
+          probes.push(JSON.parse(String(init?.body)));
+          return jsonResponse({ modelChanged: true });
+        });
+        const teardown = initializePlannedGraphPage(browser.context, {
+          radiusRenderGraph: () => ({ update: vi.fn(), destroy: vi.fn() }),
+          radiusSetGraphLoading: vi.fn()
+        });
+        await settle(browser);
+        expect(status.textContent).toBe(missing);
+
+        browser.clock.tick(MODEL_MISSING_RECHECK_MS);
+        await settle(browser);
+
+        // One read-only check, then one plan request that loads the new plan.
+        expect(probes).toEqual([
+          {
+            repo: "octo/app",
+            branch: "feature",
+            probeModel: true
+          }
+        ]);
+        expect(bodies).toHaveLength(2);
+        expect(bodies[1]).toMatchObject({ refresh, restartWait: true });
+        expect(bodies[1]).not.toHaveProperty("retryModeling");
+        expect(browser.nav.reloads).toBe(1);
+        teardown();
+      }
+    );
+
+    it("stops the quiet check when the selection changes or the page closes", async () => {
+      const { browser, branch } = fixture();
+      browser.net.handle("/api/plan-graph", () =>
+        jsonResponse({ modelMissing: missing })
+      );
+      const probes: unknown[] = [];
+      browser.net.handle("/api/load-graph", (init) => {
+        probes.push(JSON.parse(String(init?.body)));
+        return jsonResponse({ modelMissing: missing });
+      });
+      const teardown = initializePlannedGraphPage(browser.context, globals());
+      await settle(browser);
+      browser.clock.tick(MODEL_MISSING_RECHECK_MS / 2);
+
+      // The re-plan starts its own check, due later than the old one.
+      branch.dispatch("change");
+      await settle(browser);
+      browser.clock.tick(MODEL_MISSING_RECHECK_MS / 2);
+      await settle(browser);
+      expect(probes).toEqual([]);
+      teardown();
+      browser.clock.tick(MODEL_MISSING_RECHECK_MS * 2);
+      await settle(browser);
+      expect(probes).toEqual([]);
+    });
+
+    it("offers Generate model without a graph wrapper", async () => {
+      const { browser, button, status } = fixture({ withWrapper: false });
+      browser.net.handle("/api/plan-graph", () =>
+        jsonResponse({ modelMissing: missing })
+      );
+      const teardown = initializePlannedGraphPage(browser.context, globals());
+      await settle(browser);
+      expect(status.textContent).toBe(missing);
+      expect(button.textContent).toBe(PLAN_GENERATE_LABEL);
+      teardown();
+    });
+
+    it("keeps a cached plan on screen when a refresh finds no model", async () => {
+      const { browser, button, status } = fixture({
+        resources: [{ id: "app/web" }]
+      });
+      const bodies: Record<string, unknown>[] = [];
+      browser.net.handle("/api/plan-graph", (init) => {
+        bodies.push(JSON.parse(String(init?.body)));
+        return jsonResponse({ modelMissing: missing });
+      });
+      const destroy = vi.fn();
+      const teardown = initializePlannedGraphPage(browser.context, {
+        radiusRenderGraph: () => ({ update: vi.fn(), destroy }),
+        radiusSetGraphLoading: vi.fn()
+      });
+      await settle(browser);
+
+      expect(destroy).not.toHaveBeenCalled();
+      expect(status.textContent).toBe(missing);
+      expect(button.textContent).toBe(PLAN_GENERATE_LABEL);
+      button.dispatch("click");
+      await settle(browser);
+      expect(bodies[1]).toMatchObject({ refresh: true, generateModel: true });
+      expect(destroy).not.toHaveBeenCalled();
+      teardown();
+    });
+
+    it("drops Generate model when a later request fails or the selection changes", async () => {
+      const { browser, button, branch } = fixture();
+      let attempts = 0;
+      browser.net.handle("/api/plan-graph", () => {
+        attempts++;
+        if (attempts === 2) return Promise.reject(new Error("offline"));
+        return jsonResponse({ modelMissing: missing });
+      });
+      const teardown = initializePlannedGraphPage(browser.context, globals());
+      await settle(browser);
+      expect(button.textContent).toBe(PLAN_GENERATE_LABEL);
+
+      button.dispatch("click");
+      await settle(browser);
+      expect(button.textContent).toBe(PLAN_RETRY_LABEL);
+
+      button.dispatch("click");
+      await settle(browser);
+      expect(button.textContent).toBe(PLAN_GENERATE_LABEL);
+      branch.dispatch("change");
+      expect(button.textContent).not.toBe(PLAN_GENERATE_LABEL);
+      teardown();
+    });
   });
 
   it("ignores a Refresh click while its request is pending", async () => {

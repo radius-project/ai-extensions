@@ -52,12 +52,17 @@ import {
   settleDeployStatuses
 } from "../../../src/deploy-artifacts.js";
 import type { CanvasGraphResource, CanvasState } from "../../../src/shared.js";
-import { GRAPH_APP_BICEP_IDLE_TIMEOUT_MS } from "../../../src/graph-progress-contract.js";
+import {
+  GRAPH_APP_BICEP_IDLE_TIMEOUT_MS,
+  appModelMissingMessage,
+  deployedAppModelMissingMessage
+} from "../../../src/graph-progress-contract.js";
 import { createTestCanvasServerRuntime } from "../../support/server/production-runtime.js";
 import { createEnvironmentExecutionOwner } from "../../../src/runtime/environment-execution-owner.js";
 import { AUTHORING_REVISION_POLL_MS } from "../../../src/runtime/model-authoring-owner.js";
 import { createDeferred } from "../../support/browser/fakes.js";
 import { setAppBicepHandoff } from "../../../src/server.js";
+import { READ_ONLY_MODEL_SELECTION } from "../../../src/workspace.js";
 import { createRuntimeSdkHarness } from "../../support/runtime/sdk-harness.js";
 
 function initCommittedGraphWorkspace(workspace: string) {
@@ -567,7 +572,9 @@ describe("graph concurrency through production HTTP routes", () => {
         h = await concurrentGraphRuntime(workspace);
         h.entry.state.canvasInstanceId = "graph-races";
         sdk.servers.set("graph-races", h.entry);
-        expect(await (await h.load()).json()).toMatchObject({
+        expect(
+          await (await h.load({ generateModel: true })).json()
+        ).toMatchObject({
           needsAppBicep: true
         });
         await completed.promise;
@@ -636,6 +643,153 @@ describe("graph concurrency through production HTTP routes", () => {
     }
   );
 
+  it("offers Generate model through the production routes without an authoring lifecycle", async () => {
+    const workspace = mkdtempSync(path.join(tmpdir(), "radius-handoff-http-"));
+    let h: Awaited<ReturnType<typeof concurrentGraphRuntime>> | undefined;
+    const handoff = vi.fn(async () => {});
+    setAppBicepHandoff(handoff);
+    try {
+      initCommittedGraphWorkspace(workspace);
+      writeFileSync(path.join(workspace, "Dockerfile"), "FROM scratch");
+      h = await concurrentGraphRuntime(workspace);
+      for (const route of ["load-graph", "plan-graph"] as const)
+        expect(await (await h.load({}, route)).json()).toMatchObject({
+          modelMissing: expect.stringContaining("No application model exists")
+        });
+      expect(handoff).not.toHaveBeenCalled();
+    } finally {
+      setAppBicepHandoff(null);
+      await h?.close();
+      rmSync(workspace, { force: true, recursive: true });
+    }
+  });
+
+  it("asks the runtime to author only for Generate model and to check drift otherwise", async () => {
+    const workspace = mkdtempSync(path.join(tmpdir(), "radius-handoff-http-"));
+    let h: Awaited<ReturnType<typeof concurrentGraphRuntime>> | undefined;
+    const handoff = vi.fn<Parameters<typeof setAppBicepHandoff>[0] & {}>(
+      async () => {}
+    );
+    setAppBicepHandoff(handoff);
+    try {
+      initCommittedGraphWorkspace(workspace);
+      writeFileSync(path.join(workspace, "Dockerfile"), "FROM scratch");
+      h = await concurrentGraphRuntime(workspace);
+      await h.load({ generateModel: true });
+      await vi.waitFor(() => expect(handoff).toHaveBeenCalledOnce());
+      expect(handoff.mock.calls[0]?.[0]).toMatchObject({
+        userRequested: true,
+        freshnessOnly: false
+      });
+
+      mkdirSync(path.join(workspace, ".radius"), { recursive: true });
+      writeFileSync(
+        path.join(workspace, ".radius", "app.bicep"),
+        "resource saved\n"
+      );
+      const builds = h.builds;
+      const response = h.load({ restartWait: true });
+      await vi.waitFor(() => expect(builds).toHaveLength(1));
+      builds[0].resolve();
+      await response;
+      await vi.waitFor(() => expect(handoff).toHaveBeenCalledTimes(2));
+      expect(handoff.mock.calls[1]?.[0]).toMatchObject({ freshnessOnly: true });
+    } finally {
+      setAppBicepHandoff(null);
+      await h?.close();
+      rmSync(workspace, { force: true, recursive: true });
+    }
+  });
+
+  it.each([
+    ["the checked-out branch", "main"],
+    ["a renamed worktree branch", "old-name"]
+  ])(
+    "tells the Deployed view %s has no model, even with a recorded deployment",
+    async (_case, recorded) => {
+      const workspace = mkdtempSync(
+        path.join(tmpdir(), "radius-deployed-http-")
+      );
+      let h: Awaited<ReturnType<typeof concurrentGraphRuntime>> | undefined;
+      const handoff = vi.fn(async () => {});
+      setAppBicepHandoff(handoff);
+      try {
+        initCommittedGraphWorkspace(workspace);
+        writeFileSync(path.join(workspace, "Dockerfile"), "FROM scratch");
+        h = await concurrentGraphRuntime(workspace);
+        Object.assign(h.entry.state, {
+          workspaceBranch: recorded,
+          contextBranch: recorded,
+          contextBranchSource: "workspace",
+          graphTargetRepo: "octo/app",
+          graphBranch: recorded,
+          graphFollowsWorkspaceBranch: true,
+          deployStatus: "success",
+          deployRunId: 42,
+          deployEnvName: "dev",
+          deployAppName: "app"
+        });
+
+        const response = await fetch(
+          `${h.entry.baseUrl}/api/deployed-graph?repo=octo%2Fapp&environment=dev&application=app`
+        );
+
+        expect(response.status).toBe(200);
+        expect(await response.json()).toEqual({
+          error: deployedAppModelMissingMessage("octo/app", "main"),
+          retry: false
+        });
+        expect(handoff).not.toHaveBeenCalled();
+      } finally {
+        setAppBicepHandoff(null);
+        await h?.close();
+        rmSync(workspace, { force: true, recursive: true });
+      }
+    }
+  );
+
+  it("reports a both-missing diff as read-only through the real runtime without authoring", async () => {
+    const workspace = mkdtempSync(path.join(tmpdir(), "radius-diff-http-"));
+    const sdk = await createRuntimeSdkHarness({
+      workspaceTreeByRepoBranch: { "octo/app@main": ["Dockerfile"] },
+      workspaceContext: {
+        workspacePath: workspace,
+        repo: "octo/app",
+        branch: "main"
+      }
+    });
+    let h: Awaited<ReturnType<typeof concurrentGraphRuntime>> | undefined;
+    try {
+      initCommittedGraphWorkspace(workspace);
+      writeFileSync(path.join(workspace, "Dockerfile"), "FROM scratch");
+      const handoff = sdk.capturedHostCallbacks.appBicepHandoff;
+      if (!handoff) throw new Error("Runtime registered no authoring callback");
+      const settled: Promise<unknown>[] = [];
+      setAppBicepHandoff((input) => {
+        const pending = handoff(input);
+        settled.push(pending.catch(() => undefined));
+        return pending;
+      });
+      h = await concurrentGraphRuntime(workspace);
+      const diff = { base: "main", head: "main" };
+
+      // The refusal reaches the first answer or the next poll, depending on
+      // when the runtime settles; it never becomes an authoring turn.
+      await vi.waitFor(async () => {
+        await Promise.all(settled);
+        expect(
+          await (await h!.load(diff, "diff-branches")).json()
+        ).toMatchObject({ error: READ_ONLY_MODEL_SELECTION });
+      });
+      expect(sdk.session.send).not.toHaveBeenCalled();
+    } finally {
+      setAppBicepHandoff(null);
+      await h?.close();
+      await sdk.extension.shutdown("test");
+      rmSync(workspace, { force: true, recursive: true });
+    }
+  });
+
   it("reports a rejected modeling handoff to the next poll and respects explicit retry", async () => {
     const workspace = mkdtempSync(path.join(tmpdir(), "radius-handoff-http-"));
     let h: Awaited<ReturnType<typeof concurrentGraphRuntime>> | undefined;
@@ -646,9 +800,9 @@ describe("graph concurrency through production HTTP routes", () => {
       initCommittedGraphWorkspace(workspace);
       writeFileSync(path.join(workspace, "Dockerfile"), "FROM scratch");
       h = await concurrentGraphRuntime(workspace);
-      expect(await (await h.load()).json()).toMatchObject({
-        needsAppBicep: true
-      });
+      expect(
+        await (await h.load({ generateModel: true })).json()
+      ).toMatchObject({ needsAppBicep: true });
       expect(await (await h.load()).json()).toMatchObject({
         needsAppBicep: true
       });
@@ -764,7 +918,11 @@ describe("graph concurrency through production HTTP routes", () => {
             plannedEnvironment: "fixture-env",
             plannedResources: cached
           });
-        expect(await (await h.load(request, route)).json()).toMatchObject({
+        expect(
+          await (
+            await h.load({ ...request, generateModel: true }, route)
+          ).json()
+        ).toMatchObject({
           needsAppBicep: true
         });
         expect(h.entry.state.plannedResources ?? undefined).toEqual(cached);
@@ -813,13 +971,21 @@ describe("graph concurrency through production HTTP routes", () => {
         if (retry === "saved source") {
           revision = "saved-source-2";
           now += AUTHORING_REVISION_POLL_MS;
+          // A source edit lifts the stop, but modeling starts again only when
+          // the user asks for it.
+          expect(await (await h.load(request, route)).json()).toMatchObject({
+            modelMissing: appModelMissingMessage("octo/app", "main")
+          });
+          expect(handoff).toHaveBeenCalledOnce();
         }
         expect(
           await (
             await h.load(
-              retry === "refresh" ?
-                { ...request, retryModeling: true }
-              : request,
+              // After a saved source edit the view offers Generate model; a
+              // stopped run is retried with Refresh.
+              retry === "saved source" ?
+                { ...request, generateModel: true }
+              : { ...request, retryModeling: true },
               route
             )
           ).json()
@@ -835,6 +1001,93 @@ describe("graph concurrency through production HTTP routes", () => {
       } finally {
         setAppBicepHandoff(null);
         // Graph routes launch the handoff without waiting for its workspace reads.
+        await Promise.allSettled(handoffs);
+        await sdk?.extension.shutdown("test");
+        await h?.close();
+        rmSync(workspace, {
+          force: true,
+          recursive: true,
+          maxRetries: 5,
+          retryDelay: 100
+        });
+      }
+    }
+  );
+
+  it.each([
+    ["graph", "load-graph"],
+    ["planned", "plan-graph"]
+  ])(
+    "sends one modeling turn per Generate model in the %s view after the user stops it and edits source",
+    async (_view, route) => {
+      const workspace = mkdtempSync(path.join(tmpdir(), "radius-one-turn-"));
+      let h: Awaited<ReturnType<typeof concurrentGraphRuntime>> | undefined;
+      let sdk: Awaited<ReturnType<typeof createRuntimeSdkHarness>> | undefined;
+      const handoffs: Promise<unknown>[] = [];
+      try {
+        initCommittedGraphWorkspace(workspace);
+        writeFileSync(path.join(workspace, "Dockerfile"), "FROM scratch");
+        h = await concurrentGraphRuntime(workspace);
+        h.entry.state.canvasInstanceId = "graph-races";
+        let revision = "saved-source-1";
+        let now = Date.now();
+        sdk = await createRuntimeSdkHarness(
+          {
+            workspaceTreeByRepoBranch: { "octo/app@main": ["Dockerfile"] },
+            workspaceContext: {
+              workspacePath: workspace,
+              repo: "octo/app",
+              branch: "main"
+            }
+          },
+          (deps) => {
+            deps.clock.now = () => now;
+            deps.appModel.workspaceSourceRevision = async () => revision;
+            deps.radiusAppBicepSkill = () =>
+              JSON.stringify({
+                skill: "radius-app-bicep",
+                skillBase: workspace,
+                nodeCommand: process.execPath,
+                instruction: "Run the skill."
+              });
+          }
+        );
+        sdk.servers.set("graph-races", h.entry);
+        const { appBicepHandoff, authoringLifecycle } =
+          sdk.capturedHostCallbacks;
+        if (!appBicepHandoff || !authoringLifecycle)
+          throw new Error("Missing registered authoring callbacks");
+        setAppBicepHandoff((...args: Parameters<typeof appBicepHandoff>) => {
+          const pending = appBicepHandoff(...args);
+          handoffs.push(pending);
+          return pending;
+        });
+        h.setAuthoringLifecycle(authoringLifecycle);
+        const settle = () => Promise.allSettled(handoffs);
+
+        expect(
+          await (await h.load({ generateModel: true }, route)).json()
+        ).toMatchObject({ needsAppBicep: true });
+        await settle();
+        expect(sdk.session.send).toHaveBeenCalledOnce();
+
+        // The user stops the turn, which leaves its run registered, and then
+        // saves a source edit. The view keeps polling.
+        revision = "saved-source-2";
+        now += AUTHORING_REVISION_POLL_MS;
+        for (let poll = 0; poll < 3; poll++) {
+          await h.load({}, route);
+          await settle();
+        }
+        expect(sdk.session.send).toHaveBeenCalledOnce();
+
+        expect(
+          await (await h.load({ generateModel: true }, route)).json()
+        ).toMatchObject({ needsAppBicep: true });
+        await settle();
+        expect(sdk.session.send).toHaveBeenCalledTimes(2);
+      } finally {
+        setAppBicepHandoff(null);
         await Promise.allSettled(handoffs);
         await sdk?.extension.shutdown("test");
         await h?.close();

@@ -34,6 +34,7 @@ function setup(options?: Parameters<typeof createFakeDependencies>[0]) {
   const modelingActivity = {
     announce: vi.fn(),
     release: vi.fn(),
+    idle: vi.fn(async () => false),
     inFlight: vi.fn(async () => false)
   };
   const missingModelHandoffs = createMissingModelHandoffClaims(() =>

@@ -318,7 +318,7 @@ describe("RU-03: tool declarations", () => {
       );
     });
 
-    it("opens the graph first and leaves missing-model authoring to the Canvas handoff", () => {
+    it("opens the graph first and leaves starting missing-model authoring to the user", () => {
       expect(RADIUS_SESSION_START_CONTEXT).toContain(
         "without explicitly requesting model creation or updates"
       );
@@ -326,10 +326,13 @@ describe("RU-03: tool declarations", () => {
         '1. Open the graph Canvas first, without checking for or generating app.bicep: open_canvas({ canvasId: "radius", instanceId: "<radius-instance>", input: { page: "graph", repo: "<current-repo>" } }).'
       );
       expect(RADIUS_SESSION_START_CONTEXT).toContain(
-        "Let the Canvas detect a missing app.bicep and queue its automatic radius-app-model authoring handoff."
+        "If the branch has no app.bicep, the Canvas does not start modeling on its own. It shows a Generate model button, and modeling starts when the user selects it."
       );
       expect(RADIUS_SESSION_START_CONTEXT).toContain(
-        "Do not inspect the workspace or poll to detect a missing model, and do not start missing-model generation independently through radius_generate_app, the radius-app-model skill, or a delegated agent."
+        "do not ask the user whether to generate one, and do not start missing-model generation through radius_generate_app, the radius-app-model skill, or a delegated agent."
+      );
+      expect(RADIUS_SESSION_START_CONTEXT).not.toContain(
+        "automatic radius-app-model authoring handoff"
       );
       expect(RADIUS_SESSION_START_CONTEXT).not.toContain(
         "First, check whether"

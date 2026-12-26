@@ -107,6 +107,9 @@ export interface GraphProgressRecord {
   // the wait; retaining the verdict prevents that request from restarting it.
   graphProgressWaitExpiredMessage?: string;
   graphProgressHandoffFailure?: string;
+  // Set once the user asks to generate a missing model, so the page's later
+  // polls in the same wait keep waiting instead of offering to start again.
+  graphProgressModelingRequested?: boolean;
 }
 
 // Append one event to the instance's build record.

@@ -1151,6 +1151,70 @@ describe("modelingRunLastActivityAtMs", () => {
       await fs.rm(dir, { recursive: true, force: true });
     }
   });
+
+  // Retiring a registered run needs proof it is idle, so a strict read
+  // reports what it could not read.
+  it.runIf(process.platform !== "win32")(
+    "reports an unreadable workspace only to a strict read",
+    async () => {
+      const dir = await workspaceDir();
+      const radius = path.join(dir, ".radius");
+      try {
+        await fs.mkdir(path.join(radius, ".staging-run-7"), {
+          recursive: true
+        });
+        await fs.chmod(radius, 0o000);
+
+        expect(await modelingRunLastActivityAtMs(dir)).toBeNull();
+        await expect(
+          modelingRunLastActivityAtMs(dir, undefined, true)
+        ).rejects.toMatchObject({ code: "EACCES" });
+      } finally {
+        await fs.chmod(radius, 0o755);
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    }
+  );
+
+  it.runIf(process.platform !== "win32").each([
+    ["a staging directory it cannot list", 0o000, false],
+    ["staged files it cannot stat", 0o444, true]
+  ])("reports %s only to a strict read", async (_case, mode, readsStage) => {
+    const dir = await workspaceDir();
+    const staging = path.join(dir, ".radius", ".staging-run-7");
+    try {
+      await fs.mkdir(staging, { recursive: true });
+      await fs.writeFile(path.join(staging, "app.bicep"), "// model\n");
+      const stagedAtMs = (await fs.stat(staging)).mtimeMs;
+      await fs.chmod(staging, mode);
+
+      // A lenient read keeps what it could read and skips the rest.
+      expect(await modelingRunLastActivityAtMs(dir)).toBe(
+        readsStage ? stagedAtMs : null
+      );
+      await expect(
+        modelingRunLastActivityAtMs(dir, undefined, true)
+      ).rejects.toMatchObject({ code: "EACCES" });
+    } finally {
+      await fs.chmod(staging, 0o755);
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("treats a missing .radius directory as no activity even for a strict read", async () => {
+    const dir = await workspaceDir();
+    try {
+      expect(
+        await modelingRunLastActivityAtMs(dir, undefined, true)
+      ).toBeNull();
+      await fs.writeFile(path.join(dir, ".radius"), "not a directory");
+      expect(
+        await modelingRunLastActivityAtMs(dir, undefined, true)
+      ).toBeNull();
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("hasRadiusApplicationModel", () => {

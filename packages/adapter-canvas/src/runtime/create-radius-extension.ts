@@ -25,7 +25,10 @@ import {
   createModelingActivity,
   observeWorkspaceModelingRun
 } from "./modeling-activity.js";
-import { createMissingModelHandoffClaims } from "./missing-model-handoff-claims.js";
+import {
+  createMissingModelHandoffClaims,
+  missingModelHandoffTarget
+} from "./missing-model-handoff-claims.js";
 import {
   RADIUS_CANVAS_INSTANCE_ID,
   RADIUS_SESSION_START_CONTEXT
@@ -153,13 +156,14 @@ export function createRadiusExtension(
   // unrelated work silence a handoff that should have been sent.
   const modelingActivity = createModelingActivity({
     now: () => deps.clock.now(),
-    observeStagedRun: (repo, branches, workspace) =>
+    observeStagedRun: (repo, branches, workspace, strict) =>
       observeWorkspaceModelingRun(
         repo,
         branches,
         workspace,
         deps.appModel.modelingRunLastActivityAtMs,
-        (path) => authoring.owner.currentRun(repo, branches, path)?.stagingDir
+        (path) => authoring.owner.currentRun(repo, branches, path)?.stagingDir,
+        strict
       )
   });
 
@@ -243,6 +247,13 @@ export function createRadiusExtension(
         path: context.workspacePath,
         waitStartedAtMs
       }),
+    modelingIdle: (repo, branches, context) =>
+      modelingActivity.idle(repo, branches, {
+        repo: context.workspaceRepo || "",
+        branch: context.workspaceBranch || "",
+        path: context.workspacePath
+      }),
+    retireAbandonedManaged: authoring.owner.retireAbandoned,
     announceModelingRun: (repo, branches) => {
       const releases = branches.map((branch) =>
         modelingActivity.announce({ repo, branch })
@@ -266,7 +277,16 @@ export function createRadiusExtension(
       authoring.owner.currentRun(repo, branches, state.workspacePath)
         ?.stagingDir,
     selectionChanged: authoring.selectionChanged,
-    isCancelled: handOffAppModel.isCancelled
+    isCancelled: handOffAppModel.isCancelled,
+    modelingInFlight: async (state, repo, branches) =>
+      missingModelHandoffs.current(
+        missingModelHandoffTarget(repo, branches)
+      ) !== null ||
+      modelingActivity.inFlight(repo, branches, {
+        repo: state.workspaceRepo || "",
+        branch: state.workspaceBranch || "",
+        path: state.workspacePath
+      })
   });
   deps.hostCallbacks.setAppBicepHandoff(
     ({
@@ -277,7 +297,9 @@ export function createRadiusExtension(
       state,
       isCurrent,
       environmentKey,
-      userRequested
+      userRequested,
+      freshnessOnly,
+      onAuthoringSent
     }) => {
       const panelIsCurrent = state && authoring.capturePanel(state);
       return handOffAppModel({
@@ -289,7 +311,9 @@ export function createRadiusExtension(
         isCurrent: () =>
           panelIsCurrent?.() !== false && isCurrent?.() !== false,
         environmentKey,
-        userRequested
+        userRequested,
+        freshnessOnly,
+        onAuthoringSent
       });
     }
   );

@@ -55,7 +55,8 @@ export interface ModelingActivityDependencies {
   observeStagedRun(
     repo: string,
     branches: ReadonlyArray<string>,
-    workspace: ModelingWorkspace
+    workspace: ModelingWorkspace,
+    strict?: boolean
   ): Promise<number | null>;
 }
 
@@ -63,6 +64,13 @@ export interface ModelingActivity {
   announce(announcement: ModelingAnnouncement): () => void;
   release(announcement: ModelingAnnouncement): void;
   inFlight(
+    repo: string,
+    branches: ReadonlyArray<string>,
+    workspace: ModelingWorkspace
+  ): Promise<boolean>;
+  // True only when the probe could read the workspace and saw no recent
+  // modeling: the evidence needed before a registered run is replaced.
+  idle(
     repo: string,
     branches: ReadonlyArray<string>,
     workspace: ModelingWorkspace
@@ -75,9 +83,12 @@ export async function observeWorkspaceModelingRun(
   workspace: ModelingWorkspace,
   modelingRunLastActivityAtMs: (
     workspacePath: string | null | undefined,
-    managedStage?: string
+    managedStage?: string,
+    strict?: boolean
   ) => Promise<number | null>,
-  liveStage?: (workspacePath: string | null | undefined) => string | undefined
+  liveStage?: (workspacePath: string | null | undefined) => string | undefined,
+  // Report an unreadable workspace instead of answering "no activity".
+  strict = false
 ): Promise<number | null> {
   if (
     !repo ||
@@ -85,14 +96,21 @@ export async function observeWorkspaceModelingRun(
     workspace.repo !== repo ||
     !branches.some((branch) => branch === workspace.branch)
   ) {
+    if (strict)
+      throw new Error("The modeling target is not the workspace checkout.");
     return null;
   }
   const stage = liveStage?.(workspace.path);
-  if (!stage) return modelingRunLastActivityAtMs(workspace.path);
-  const activity = await modelingRunLastActivityAtMs(workspace.path, stage);
+  if (!stage)
+    return modelingRunLastActivityAtMs(workspace.path, undefined, strict);
+  const activity = await modelingRunLastActivityAtMs(
+    workspace.path,
+    stage,
+    strict
+  );
   return liveStage?.(workspace.path) === stage ?
       activity
-    : modelingRunLastActivityAtMs(workspace.path);
+    : modelingRunLastActivityAtMs(workspace.path, undefined, strict);
 }
 
 // Bounds the announcement map. One entry per repo+branch modeled in this
@@ -133,6 +151,34 @@ export function createModelingActivity(
     });
   };
 
+  const stagedActivity = async (
+    repo: string,
+    branches: ReadonlyArray<string>,
+    workspace: ModelingWorkspace,
+    strict = false
+  ): Promise<"active" | "idle" | "unknown"> => {
+    let activityAtMs: number | null;
+    try {
+      activityAtMs = await deps.observeStagedRun(
+        repo,
+        branches,
+        workspace,
+        strict
+      );
+    } catch {
+      return "unknown";
+    }
+    return (
+        activityAtMs !== null &&
+          deps.now() - activityAtMs < MODELING_STAGING_ACTIVITY_TTL_MS &&
+          (workspace.waitStartedAtMs === undefined ||
+            deps.now() - workspace.waitStartedAtMs <
+              MODELING_STAGING_ACTIVITY_TTL_MS)
+      ) ?
+        "active"
+      : "idle";
+  };
+
   return {
     announce({ repo, branch }: ModelingAnnouncement): () => void {
       if (!repo || !branch) return () => {};
@@ -156,27 +202,21 @@ export function createModelingActivity(
       workspace: ModelingWorkspace
     ): Promise<boolean> {
       if (!repo) return false;
-      const nowMs = deps.now();
-      if (announced(nowMs, repo, branches, workspace)) return true;
+      if (announced(deps.now(), repo, branches, workspace)) return true;
       // A probe that cannot answer must not claim a run is in flight: this
       // suppresses the authoring handoff, so an unreadable workspace has to
       // leave the question askable rather than silence it.
-      try {
-        const activityAtMs = await deps.observeStagedRun(
-          repo,
-          branches,
-          workspace
-        );
-        return (
-          activityAtMs !== null &&
-          deps.now() - activityAtMs < MODELING_STAGING_ACTIVITY_TTL_MS &&
-          (workspace.waitStartedAtMs === undefined ||
-            deps.now() - workspace.waitStartedAtMs <
-              MODELING_STAGING_ACTIVITY_TTL_MS)
-        );
-      } catch {
+      return (await stagedActivity(repo, branches, workspace)) === "active";
+    },
+
+    async idle(
+      repo: string,
+      branches: ReadonlyArray<string>,
+      workspace: ModelingWorkspace
+    ): Promise<boolean> {
+      if (!repo || announced(deps.now(), repo, branches, workspace))
         return false;
-      }
+      return (await stagedActivity(repo, branches, workspace, true)) === "idle";
     }
   };
 }

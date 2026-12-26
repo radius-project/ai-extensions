@@ -22,6 +22,8 @@ import {
   showGraphModelingFailure,
   unsupportedGraphModelMessage
 } from "./graph-modeling-failure.js";
+import { watchForModelArrival } from "./model-arrival-watch.js";
+import type { ModelArrivalWatch } from "./model-arrival-watch.js";
 
 const ENTRY_KEY = "planned-graph-page";
 export const PLAN_DEBOUNCE_MS = 150;
@@ -104,16 +106,21 @@ export function initializePlannedGraphPage(
   let nextRequestRefresh = page.resources.length > 0;
   let restartWait = true;
   let userRetry = false;
+  // The queued retry is Generate model rather than Refresh.
+  let userGenerate = false;
   // Return focus to the primary button once an explicit Refresh settles.
   let focusAfterRetry = false;
   // Re-issues the current selection. Assigned once the scheduler exists, since
   // the retry must go through the same serialization as a user-driven request
   // rather than starting a second overlapping compile.
   let requeue: (() => void) | null = null;
+  let modelWatch: ModelArrivalWatch | null = null;
 
   const stopAppBicepRetry = (): void => {
     if (appBicepRetry !== null) entry.cancel(appBicepRetry);
     appBicepRetry = null;
+    modelWatch?.cancel();
+    modelWatch = null;
   };
   // The scheduler's idle callback re-applies the button state, which turns the
   // primary button into Refresh after this failure.
@@ -127,6 +134,36 @@ export function initializePlannedGraphPage(
       containerId: "graph-container",
       statusIds: ["plan-status"]
     });
+  };
+
+  // Nothing failed: the branch has no model and nobody asked for one, so the
+  // primary button offers Generate model. A refresh keeps the plan already on
+  // screen, as it does while a model is being generated. A quiet check keeps
+  // running, so a model saved from chat still loads.
+  const showModelMissing = (
+    message: string,
+    retainGraph: boolean,
+    branch: string
+  ): void => {
+    modelWatch?.cancel();
+    modelWatch = watchForModelArrival(context, entry, {
+      repo: page.repo,
+      branch,
+      onChange: () => {
+        modelWatch = null;
+        restartWait = true;
+        requeue?.();
+      }
+    });
+    plan.retryRecommended = true;
+    plan.retryGeneratesModel = true;
+    if (!retainGraph) {
+      controller?.destroy();
+      controller = null;
+      const wrapper = context.dom.byId("graph-container-wrapper");
+      if (wrapper) wrapper.innerHTML = '<div id="graph-container"></div>';
+    }
+    status(context, message, "info");
   };
 
   const stopProgress = (): void => {
@@ -159,7 +196,9 @@ export function initializePlannedGraphPage(
     const restartExpiredWait = restartWait;
     restartWait = false;
     const retryModeling = userRetry;
+    const generateModel = userGenerate;
     userRetry = false;
+    userGenerate = false;
     const current = (): boolean => entry.active && isCurrent();
 
     if (plan.envsStale && !refresh) {
@@ -260,7 +299,9 @@ export function initializePlannedGraphPage(
           ...(selectedEnvironment ? { environment: selectedEnvironment } : {}),
           refresh,
           restartWait: restartExpiredWait,
-          ...(retryModeling ? { retryModeling: true } : {})
+          ...(generateModel ? { generateModel: true }
+          : retryModeling ? { retryModeling: true }
+          : {})
         }),
         signal: abort?.signal
       })
@@ -268,6 +309,8 @@ export function initializePlannedGraphPage(
       .then((payload) => {
         if (!current()) return;
         if (readBoolean(payload, "stale")) return;
+        const offeredGenerate = plan.retryGeneratesModel;
+        plan.retryGeneratesModel = false;
         const resolvedBranch = readString(payload, "resolvedBranch");
         if (resolvedBranch && resolvedBranch !== selectedBranch) {
           context.nav.reload();
@@ -308,12 +351,20 @@ export function initializePlannedGraphPage(
           status(context, stopped, "info");
           return;
         }
+        const missing = readString(payload, "modelMissing");
+        if (missing) {
+          if (retainGraph) nextRequestRefresh = true;
+          showModelMissing(missing, retainGraph, selectedBranch);
+          return;
+        }
         const unsupported = unsupportedGraphModelMessage(payload);
         if (unsupported) {
           showModelingFailure(unsupported);
           return;
         }
         if (readBoolean(payload, "needsAppBicep")) {
+          // The requested run is under way, so stop offering to start it.
+          if (offeredGenerate) plan.retryRecommended = false;
           nextRequestRefresh = refresh;
           status(
             context,
@@ -347,6 +398,7 @@ export function initializePlannedGraphPage(
         if (!current()) return;
         plan.requestFailed = true;
         plan.retryRecommended = true;
+        plan.retryGeneratesModel = false;
         context.logger.error("Radius planned graph request failed.", error);
         status(
           context,
@@ -383,8 +435,13 @@ export function initializePlannedGraphPage(
 
   // Hold the deploy action closed while a plan is pending: the preview it would
   // deploy does not exist yet, and the request may still fail.
-  const queue = (immediate = false, explicitRetry = false): void => {
+  const queue = (
+    immediate = false,
+    explicitRetry = false,
+    generate = false
+  ): void => {
     userRetry = explicitRetry;
+    userGenerate = generate;
     stopAppBicepRetry();
     requestAbort?.abort();
     requestAbort = null;
@@ -406,6 +463,7 @@ export function initializePlannedGraphPage(
       nextRequestRefresh = false;
       restartWait = true;
       plan.retryRecommended = false;
+      plan.retryGeneratesModel = false;
       focusAfterRetry = false;
       queue();
     });
@@ -416,7 +474,7 @@ export function initializePlannedGraphPage(
         if (button.disabled) return;
         restartWait = true;
         focusAfterRetry = true;
-        queue(true, true);
+        queue(true, true, plan.retryGeneratesModel);
         return;
       }
       if (button.dataset.mode === "create-env") {
@@ -467,6 +525,7 @@ export function initializePlannedGraphPage(
   entry.onTeardown(() => {
     requestAbort?.abort();
     requestAbort = null;
+    stopAppBicepRetry();
     stopProgress();
     controller?.destroy();
     controller = null;

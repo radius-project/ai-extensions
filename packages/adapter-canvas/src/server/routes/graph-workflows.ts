@@ -17,7 +17,10 @@ import {
   expireGraphProgressWait,
   recordGraphBuildEvent
 } from "../../shared.js";
-import { evaluateAppBicepWait } from "../../graph-progress-contract.js";
+import {
+  appModelMissingMessage,
+  evaluateAppBicepWait
+} from "../../graph-progress-contract.js";
 import {
   ownsWorkspaceGraphOutput,
   recordModeledGraphSave,
@@ -55,6 +58,10 @@ import type {
   WorkspaceBranchResolution
 } from "../../workspace.js";
 import {
+  isWorkspaceSelection,
+  READ_ONLY_MODEL_SELECTION
+} from "../../workspace.js";
+import {
   appModelAuthoringFailure,
   clearAppModelAuthoringFailure,
   reconcileAppModelAuthoringFailure,
@@ -85,22 +92,25 @@ const GENERATING_APP_BICEP_MESSAGE =
   "Copilot is generating .radius/app.bicep with the Radius app-model skill.";
 const AUTHORING_STOPPED =
   "Application modeling stopped. Select Refresh to try again.";
+const CREATING_APP_BICEP_DETAIL =
+  "Copilot is creating .radius/app.bicep with the Radius app-model skill.";
 
-// Reloading unchanged source never requests another attempt.
+// Only Refresh tries again. A source or environment change clears the failure
+// the next time the view loads, which then offers Generate model.
 function appModelAuthoringFailureDetail(
   failure: AppModelAuthoringFailure,
   sourceUnavailable = false
 ): string {
-  // Only planned attempts record an environment, so only they retry on an
+  // Only planned attempts record an environment, so only they clear on an
   // environment change.
-  const update =
+  const changes =
     failure.environmentKey ?
-      "update the branch or target environment"
-    : "update the branch";
+      "saved source files, the branch, or the target environment"
+    : "saved source files or the branch";
   const recovery =
     failure.sourceRevision && !sourceUnavailable ?
-      `To retry, change saved source files, ${update}, or click Refresh.`
-    : "The source revision could not be read. Automatic retry is paused. Click Refresh to retry, or reload to check the source again.";
+      `Click Refresh to retry. A change to ${changes} also clears this error the next time the view loads.`
+    : "The source revision could not be read. Click Refresh to retry.";
   return `Application model generation failed: ${failure.error} ${recovery}`;
 }
 
@@ -127,6 +137,27 @@ export interface GraphPlanningWorkflows {
   diffBranches(request: GraphWorkflowRequest): Promise<GraphWorkflowOutcome>;
 }
 
+export interface AppBicepHandoffOptions {
+  page: string;
+  progressView: GraphProgressView;
+  // Re-checked inside the handoff, immediately before it mints attempt tokens
+  // and speaks, because it probes and waits long after this route responded.
+  // It follows the selection, not the request, so the page's own automatic
+  // polls for the same repo and branches do not end the handoff.
+  isCurrent?: () => boolean;
+  environmentKey?: string;
+  onFailure?: (message: string) => void;
+  userRequested?: boolean;
+  // Only a request the user made to generate a missing model sets this.
+  // Without it the handoff checks an existing model for drift and never
+  // authors one, even if the model disappears before the runtime reads it.
+  authorMissingModel?: boolean;
+  // Called once the runtime has sent the agent turn this request asked for.
+  // One request starts at most one turn, so the route stops treating later
+  // polls as that request.
+  onAuthoringSent?: () => void;
+}
+
 export interface GraphWorkflowDependencies<
   TEntry extends GraphInstanceEntry = GraphInstanceEntry
 > {
@@ -151,16 +182,7 @@ export interface GraphWorkflowDependencies<
     entry: TEntry | undefined,
     repo: string,
     branches: string | string[],
-    page: string,
-    progressView: GraphProgressView,
-    // Re-checked inside the handoff, immediately before it mints attempt tokens
-    // and speaks, because it probes and waits long after this route responded.
-    // It follows the selection, not the request, so the page's own automatic
-    // polls for the same repo and branches do not end the handoff.
-    isCurrent?: () => boolean,
-    environmentKey?: string,
-    onFailure?: (message: string) => void,
-    userRequested?: boolean
+    options: AppBicepHandoffOptions
   ): void;
   triggerGraphRepairHandoff(
     entry: TEntry,
@@ -227,6 +249,14 @@ export interface GraphWorkflowDependencies<
     repo: string,
     branches: string[]
   ): Promise<number | null>;
+  // Whether a modeling run for these branches was already requested or is
+  // under way, so a view that finds no model waits for it rather than offering
+  // to start another.
+  modelingInFlight(
+    state: CanvasState,
+    repo: string,
+    branches: string[]
+  ): Promise<boolean>;
   // Saved workspace source fingerprint or remote branch commit. An unavailable
   // read throws or returns an empty string; neither proves a source change.
   isAuthoringCancelled(
@@ -289,6 +319,23 @@ function graphProgressRecord(
   view: GraphProgressView
 ): GraphProgressRecord | undefined {
   return state.graphProgressRecords?.[view];
+}
+
+// Whether this view's last build for the same selection was a modeling
+// attempt the user asked for, or one that failed or timed out. Read before the
+// request replaces the record, so a Refresh can retry it.
+function priorModelingAttempt(
+  state: CanvasState,
+  view: GraphProgressView,
+  key: string
+): boolean {
+  const record = graphProgressRecord(state, view);
+  return (
+    record?.graphProgressKey === key &&
+    (record.graphProgressModelingRequested === true ||
+      typeof record.graphProgressHandoffFailure === "string" ||
+      typeof record.graphProgressWaitExpiredMessage === "string")
+  );
 }
 
 function beginGraphProgress(
@@ -705,16 +752,34 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
     entry: TEntry,
     repo: string,
     branch: string,
+    // Whether the read came from the worktree. The cached workspace branch
+    // can be out of date after a checkout or rename; the read is not.
+    fromWorkspace: boolean,
     progressView: Extract<GraphProgressView, "graph" | "planned">,
-    reportRefusal: (detail: string) => void,
+    reportModelEvent: (
+      eventState: GraphBuildEvent["state"],
+      detail: string
+    ) => void,
     isCurrent: () => boolean,
     // Forwarded to the handoff, which probes and waits long after this request
     // is replaced by the page's next automatic poll for the same selection.
     selectionIsCurrent: () => boolean,
-    retry: { userRequested?: boolean; environmentKey?: string },
+    retry: {
+      // An explicit Refresh or Generate model. It lifts a recorded failure or
+      // a stopped run, but only consents to modeling as described below.
+      userRequested?: boolean;
+      // The user selected Generate model.
+      generateModel?: boolean;
+      // This view's previous build for the selection was a modeling attempt.
+      retriesModeling?: boolean;
+      environmentKey?: string;
+    },
     handle: GraphProgressHandle
   ): Promise<GraphWorkflowOutcome> {
     if (!isCurrent()) return json(409, STALE_PAYLOAD);
+    // Read before the explicit retry lifts it.
+    const failureRetried =
+      appModelAuthoringFailure(entry.state, repo, branch) !== null;
     if (handle.record.graphProgressHandoffFailure)
       return json(200, {
         error: handle.record.graphProgressHandoffFailure,
@@ -740,7 +805,7 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         authoringFailure,
         sourceCheck === "unavailable"
       );
-      reportRefusal(detail);
+      reportModelEvent("failed", detail);
       return json(200, {
         error: detail,
         modelingFailed: true,
@@ -749,17 +814,15 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         branch
       });
     }
-    const authoringStopped =
-      !retry.userRequested &&
-      (await dependencies.isAuthoringCancelled({
-        state: entry.state,
-        repo,
-        branch,
-        isCurrent
-      }));
+    const authoringCancelled = await dependencies.isAuthoringCancelled({
+      state: entry.state,
+      repo,
+      branch,
+      isCurrent
+    });
     if (!isCurrent()) return json(409, STALE_PAYLOAD);
-    if (authoringStopped) {
-      reportRefusal(AUTHORING_STOPPED);
+    if (authoringCancelled && !retry.userRequested) {
+      reportModelEvent("failed", AUTHORING_STOPPED);
       return json(200, {
         error: AUTHORING_STOPPED,
         authoringStopped: AUTHORING_STOPPED,
@@ -777,7 +840,7 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         branch
       });
     if (refusal) {
-      reportRefusal(refusal);
+      reportModelEvent("failed", refusal);
       return json(200, {
         error: refusal,
         appBicepUnsupported: true,
@@ -785,24 +848,107 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         branch
       });
     }
+    // Modeling writes only the checked-out branch, so another selection gets
+    // no action that would fail, including an explicit retry.
+    if (!fromWorkspace || !isWorkspaceSelection(entry.state, repo, branch)) {
+      reportModelEvent("failed", READ_ONLY_MODEL_SELECTION);
+      return json(200, { error: READ_ONLY_MODEL_SELECTION, repo, branch });
+    }
+    // A wait that has run out ends the request, so a late poll must not renew
+    // it, even before the expiry is recorded.
+    const record = handle.record;
+    const waitEnded =
+      typeof record.graphProgressWaitExpiredMessage === "string" ||
+      (record.graphProgressWaitStartedAtMs !== undefined &&
+        evaluateAppBicepWait({
+          nowMs: dependencies.now(),
+          waitStartedAtMs: record.graphProgressWaitStartedAtMs,
+          lastActivityAtMs: record.graphProgressLastActivityAtMs ?? null
+        }).status !== "waiting");
+    // Modeling writes files and spends an agent turn, so it starts only when
+    // the user asks for it: Generate model, or a Refresh of a modeling attempt
+    // that failed, stopped, or timed out. A Refresh after any other failure,
+    // such as a network error, does not. A run already under way, such as one
+    // the user asked for in chat, is waited for instead.
+    const modelingRequested =
+      retry.generateModel === true ||
+      (retry.userRequested === true &&
+        (failureRetried ||
+          authoringCancelled ||
+          retry.retriesModeling === true)) ||
+      (record.graphProgressModelingRequested === true && !waitEnded);
+    if (!modelingRequested && !waitEnded) {
+      if (!(await dependencies.modelingInFlight(entry.state, repo, [branch]))) {
+        if (!isCurrent()) return json(409, STALE_PAYLOAD);
+        return json(200, {
+          modelMissing: appModelMissingMessage(repo, branch),
+          repo,
+          branch
+        });
+      }
+    }
+    if (!isCurrent()) return json(409, STALE_PAYLOAD);
+    reportModelEvent("running", CREATING_APP_BICEP_DETAIL);
+    if (!modelingRequested)
+      return json(200, {
+        error: GENERATING_APP_BICEP_MESSAGE,
+        needsAppBicep: true,
+        repo,
+        branch
+      });
+    record.graphProgressModelingRequested = true;
     // Both single-branch routes hand off as the "graph" page. The runtime's
     // dedupe key no longer derives from the page, but the page still names the
     // view in the prompt, and the graph view is the one the user is told to
     // reopen from either route.
-    dependencies.triggerAppBicepHandoff(
-      entry,
-      repo,
-      branch,
-      "graph",
+    dependencies.triggerAppBicepHandoff(entry, repo, branch, {
+      page: "graph",
       progressView,
-      selectionIsCurrent,
-      retry.environmentKey,
-      recordHandoffFailure(handle, selectionIsCurrent),
-      retry.userRequested || undefined
-    );
+      isCurrent: selectionIsCurrent,
+      environmentKey: retry.environmentKey,
+      onFailure: recordHandoffFailure(handle, selectionIsCurrent),
+      userRequested: retry.userRequested || undefined,
+      authorMissingModel: true,
+      onAuthoringSent: () => {
+        delete record.graphProgressModelingRequested;
+      }
+    });
     return json(200, {
       error: GENERATING_APP_BICEP_MESSAGE,
       needsAppBicep: true,
+      repo,
+      branch
+    });
+  }
+
+  // A read-only check a page makes while it says no model exists. It never
+  // builds, compiles, records progress, or hands off, so the page's normal load
+  // stays the only request that does. Anything other than a confirmed missing
+  // model on the checked-out branch, including a read error or a run already
+  // under way, tells the page to load normally.
+  async function probeModel(
+    entry: TEntry,
+    repo: string,
+    branch: string
+  ): Promise<GraphWorkflowOutcome> {
+    const changed = json(200, { modelChanged: true });
+    if (!repo || !branch || !isWorkspaceSelection(entry.state, repo, branch))
+      return changed;
+    try {
+      const selection = await pipeline.selectAppBicep(entry, repo, branch);
+      // A read that left the worktree means the checkout moved on. The full
+      // load then follows the new branch or says this one is read-only.
+      if (
+        selection.content ||
+        !selection.fromWorkspace ||
+        (await dependencies.modelingInFlight(entry.state, repo, [branch]))
+      )
+        return changed;
+    } catch {
+      return changed;
+    }
+    return json(200, {
+      modelMissing: appModelMissingMessage(repo, branch),
       repo,
       branch
     });
@@ -831,6 +977,8 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
       const requestedBranch = dependencies.optionalString(data.branch);
       const entry = dependencies.readInstanceEntry(instanceId);
       if (!entry) return MISSING_ENTRY_OUTCOME;
+      if (data.probeModel === true)
+        return await probeModel(entry, repo, requestedBranch);
       const state = entry.state;
       activeState = state;
       // Claim the request before resolving the live branch so arrival order,
@@ -872,6 +1020,9 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
       clearGraphSaveWarningForSelection(state, repo, branch);
       activeSourceToken = sourceRefContext.token;
       const progressKey = JSON.stringify({ repo, branch });
+      const explicitRetry =
+        data.retryModeling === true || data.generateModel === true;
+      const retriesModeling = priorModelingAttempt(state, "graph", progressKey);
       const progressHandle = beginGraphProgress(
         state,
         "graph",
@@ -879,7 +1030,7 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         { repo, branches: [branch] },
         dependencies.now(),
         data.restartWait === true,
-        data.retryModeling === true
+        explicitRetry
       );
       activeProgressHandle = progressHandle;
       const isCurrentSourceRef = (): boolean =>
@@ -936,7 +1087,7 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
       const content = selection.content;
       const authoringStopped =
         Boolean(content) &&
-        data.retryModeling !== true &&
+        !explicitRetry &&
         (await dependencies.isAuthoringCancelled({
           state,
           repo,
@@ -950,6 +1101,9 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
       if (content) {
         if (!ownsGraphRequest()) return json(409, STALE_PAYLOAD);
         delete progressHandle.record.graphProgressHandoffFailure;
+        // The request it consented to has a model now; a later Refresh needs
+        // its own consent.
+        delete progressHandle.record.graphProgressModelingRequested;
         clearAppModelAuthoringFailure(state, repo, branch);
         if (modelCreationIsRunning(progressHandle.record)) {
           addEvent(
@@ -965,40 +1119,38 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         // runtime classifies it and decides whether that is worth a refresh, the
         // user's agreement, or only a note; the graph itself still renders.
         if (!authoringStopped)
-          dependencies.triggerAppBicepHandoff(
-            entry,
-            repo,
-            branch,
-            "graph",
-            "graph",
-            isCurrentSelection,
-            undefined,
-            undefined,
-            data.retryModeling === true || undefined
-          );
+          dependencies.triggerAppBicepHandoff(entry, repo, branch, {
+            page: "graph",
+            progressView: "graph",
+            isCurrent: isCurrentSelection,
+            userRequested: explicitRetry || undefined
+          });
       } else {
         addEvent(
           "checking_model",
           "succeeded",
           "No application model exists yet."
         );
-        addEvent(
-          "creating_model",
-          "running",
-          "Copilot is creating .radius/app.bicep with the Radius app-model skill."
-        );
         const outcome = await appBicepHandoffOutcome(
           entry,
           repo,
           branch,
+          selection.fromWorkspace,
           "graph",
-          (detail) => addEvent("creating_model", "failed", detail),
+          (eventState, detail) =>
+            addEvent("creating_model", eventState, detail),
           () =>
             state.graphBuildGeneration === requestGeneration &&
             isCurrentGraphProgress(state, progressHandle) &&
             isCurrentSourceRef(),
           isCurrentSelection,
-          { userRequested: data.retryModeling === true },
+          // The user asked for the branch they were shown. A renamed
+          // worktree branch is offered again under its new name.
+          {
+            userRequested: explicitRetry && !resolvedBranch,
+            generateModel: data.generateModel === true && !resolvedBranch,
+            retriesModeling
+          },
           progressHandle
         );
         return withResolvedBranch(outcome, resolvedBranch);
@@ -1281,6 +1433,13 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         provider,
         environment: state.plannedEnvironment
       });
+      const explicitRetry =
+        data.retryModeling === true || data.generateModel === true;
+      const retriesModeling = priorModelingAttempt(
+        state,
+        "planned",
+        progressKey
+      );
       const progressHandle = beginGraphProgress(
         state,
         "planned",
@@ -1288,7 +1447,7 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         { repo, branches: [branch] },
         dependencies.now(),
         data.restartWait === true,
-        data.retryModeling === true
+        explicitRetry
       );
       activeProgressHandle = progressHandle;
       const isCurrentPlan = (): boolean =>
@@ -1354,21 +1513,20 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
           "succeeded",
           "No application model exists yet."
         );
-        addEvent(
-          "creating_model",
-          "running",
-          "Copilot is creating .radius/app.bicep with the Radius app-model skill."
-        );
         const outcome = await appBicepHandoffOutcome(
           entry,
           repo,
           branch,
+          selection.fromWorkspace,
           "planned",
-          (detail) => addEvent("creating_model", "failed", detail),
+          (eventState, detail) =>
+            addEvent("creating_model", eventState, detail),
           ownsPlan,
           isCurrentSelection,
           {
-            userRequested: data.retryModeling === true,
+            userRequested: explicitRetry && !resolvedBranch,
+            generateModel: data.generateModel === true && !resolvedBranch,
+            retriesModeling,
             environmentKey
           },
           progressHandle
@@ -1379,13 +1537,14 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
           samePlanSelection &&
           Array.isArray(previousPlannedResources) &&
           (outcome.payload.needsAppBicep === true ||
+            typeof outcome.payload.modelMissing === "string" ||
             outcome.payload.authoringStopped === AUTHORING_STOPPED)
         )
           state.plannedResources = previousPlannedResources;
         return withResolvedBranch(outcome, resolvedBranch);
       }
       const authoringStopped =
-        data.retryModeling !== true &&
+        !explicitRetry &&
         (await dependencies.isAuthoringCancelled({
           state,
           repo,
@@ -1396,6 +1555,9 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         }));
       if (!ownsPlan()) return json(409, STALE_PAYLOAD);
       delete progressHandle.record.graphProgressHandoffFailure;
+      // The request it consented to has a model now; a later Refresh needs
+      // its own consent.
+      delete progressHandle.record.graphProgressModelingRequested;
       clearAppModelAuthoringFailure(state, repo, branch);
       if (modelCreationIsRunning(progressHandle.record)) {
         addEvent(
@@ -1411,17 +1573,13 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
       // the same model, so a drift it can see must not go unreported merely
       // because the user reached it from a different tab.
       if (!authoringStopped)
-        dependencies.triggerAppBicepHandoff(
-          entry,
-          repo,
-          branch,
-          "graph",
-          "planned",
-          isCurrentSelection,
+        dependencies.triggerAppBicepHandoff(entry, repo, branch, {
+          page: "graph",
+          progressView: "planned",
+          isCurrent: isCurrentSelection,
           environmentKey,
-          undefined,
-          data.retryModeling === true || undefined
-        );
+          userRequested: explicitRetry || undefined
+        });
 
       const staged = await pipeline.stageArtifacts({
         entry,
@@ -1863,15 +2021,22 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
             error: progressHandle.record.graphProgressHandoffFailure,
             repo
           });
+        // The diff never authors a model. It sets the flag only because the
+        // runtime is what classifies a missing-model request: for a diff it
+        // always refuses it as a read-only selection, and onFailure turns that
+        // refusal into the diff's error. Without the flag the runtime returns
+        // silently and the diff would wait until its timeout instead.
         dependencies.triggerAppBicepHandoff(
           entry,
           repo,
           [data.base, data.head],
-          "graph-diff",
-          "diff",
-          isCurrentSelection,
-          undefined,
-          recordHandoffFailure(progressHandle, isCurrentSelection)
+          {
+            page: "graph-diff",
+            progressView: "diff",
+            isCurrent: isCurrentSelection,
+            onFailure: recordHandoffFailure(progressHandle, isCurrentSelection),
+            authorMissingModel: true
+          }
         );
         // No `branch` key here, unlike the other two routes: the diff spans two.
         return json(200, {
@@ -1904,14 +2069,11 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
       // Reported for both branches even when only one carries a model: the
       // runtime classifies each side and stays silent about the missing one,
       // which the diff renders as an added or removed application.
-      dependencies.triggerAppBicepHandoff(
-        entry,
-        repo,
-        [data.base, data.head],
-        "graph-diff",
-        "diff",
-        isCurrentSelection
-      );
+      dependencies.triggerAppBicepHandoff(entry, repo, [data.base, data.head], {
+        page: "graph-diff",
+        progressView: "diff",
+        isCurrent: isCurrentSelection
+      });
 
       const baseSource = graphSourceForSelection(
         baseSelection,

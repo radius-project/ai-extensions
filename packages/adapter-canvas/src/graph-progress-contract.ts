@@ -36,9 +36,9 @@ function minutes(ms: number): string {
 // No run activity can be observed for the selected target. This deliberately
 // avoids claiming that modeling never began: a non-workspace branch cannot be
 // monitored through the local staging directory.
-export const GRAPH_APP_BICEP_TIMEOUT_MESSAGE = `.radius/app.bicep has not appeared after ${minutes(GRAPH_APP_BICEP_IDLE_TIMEOUT_MS)}. Check the Copilot conversation for the modeling status, then reload to try again.`;
+export const GRAPH_APP_BICEP_TIMEOUT_MESSAGE = `.radius/app.bicep has not appeared after ${minutes(GRAPH_APP_BICEP_IDLE_TIMEOUT_MS)}. Check the Copilot conversation for the modeling status, then select Refresh to try again.`;
 
-export const GRAPH_APP_BICEP_MAX_WAIT_MESSAGE = `Modeling has been running for over ${minutes(GRAPH_APP_BICEP_MAX_WAIT_MS)} without producing .radius/app.bicep. Check the Copilot conversation for the reason, then reload to try again.`;
+export const GRAPH_APP_BICEP_MAX_WAIT_MESSAGE = `Modeling has been running for over ${minutes(GRAPH_APP_BICEP_MAX_WAIT_MS)} without producing .radius/app.bicep. Check the Copilot conversation for the reason, then select Refresh to try again.`;
 
 export type AppBicepWaitReason = "not-observed" | "ceiling";
 
@@ -86,3 +86,19 @@ export function evaluateAppBicepWait(
 
 export const GRAPH_MODELING_FAILURE_MESSAGE =
   "Radius could not build the application graph from .radius/app.bicep. Ask Copilot to review the application model, then try again.";
+
+// What a graph or planned view says when its branch has no model and nobody
+// asked for one. Modeling writes files and spends an agent turn, so the view
+// offers it and waits for the user instead of starting it.
+export function appModelMissingMessage(repo: string, branch: string): string {
+  return `No application model exists for ${repo} on branch ${branch}. Select Generate model to create one with Copilot.`;
+}
+
+// The Deployed view has no Generate model control, so it points at the view
+// that does.
+export function deployedAppModelMissingMessage(
+  repo: string,
+  branch: string
+): string {
+  return `No application model exists for ${repo} on branch ${branch}. Generate one from the Modeled view to see the deployed graph.`;
+}

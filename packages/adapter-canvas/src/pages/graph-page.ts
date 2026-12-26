@@ -71,7 +71,7 @@ export function graphPage(state: CanvasState = {}): string {
 <div id="graph-guidance" style="margin-top:8px; font-size:12px; color:var(--rad-text-tertiary);">
   Click a node to view source code links.
 </div>`
-    : `<div id="graph-status" class="status info">Select a branch to generate the application graph. If no app.bicep exists, one will be generated from the repo structure.</div>
+    : `<div id="graph-status" class="status info">Select a branch to view its application graph. If the branch has no application model, you can generate one with Copilot.</div>
 <div id="graph-container-wrapper"></div>`;
 
   return pageShell(

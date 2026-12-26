@@ -25,12 +25,16 @@ import {
   setSourceRefResources
 } from "../../source-refs.js";
 import type { WorkspaceBranchResolution } from "../../workspace.js";
-import { defaultBranchForState } from "../../workspace.js";
+import {
+  defaultBranchForState,
+  READ_ONLY_MODEL_SELECTION
+} from "../../workspace.js";
 import {
   GRAPH_APP_BICEP_IDLE_TIMEOUT_MS,
   GRAPH_APP_BICEP_MAX_WAIT_MESSAGE,
   GRAPH_APP_BICEP_MAX_WAIT_MS,
-  GRAPH_APP_BICEP_TIMEOUT_MESSAGE
+  GRAPH_APP_BICEP_TIMEOUT_MESSAGE,
+  appModelMissingMessage
 } from "../../graph-progress-contract.js";
 import {
   addGraphProgress,
@@ -102,6 +106,9 @@ interface PipelineScript {
   // Newest activity from a modeling run. Read only while an answer is asking
   // the page to keep waiting for the model.
   modelingActivityAtMs?: number;
+  modelingInFlight?: boolean;
+  // The octo/app branch checked out in the workspace, or null for none.
+  workspaceBranch?: string | null;
   observeModelingRun?: () => Promise<number | null>;
   // The head commit each branch is at now, keyed by branch. Missing models a
   // commit that cannot be read.
@@ -155,7 +162,9 @@ function selectionOf(
 ): AppBicepSelection {
   return {
     content: "resource app 'Radius.Compute/containers' = {}",
-    fromWorkspace: false,
+    // A missing model is confirmed by reading the worktree. A test of a read
+    // that left it says so.
+    fromWorkspace: overrides.content === null,
     branch: "main",
     bicepPath: "",
     ...overrides
@@ -169,7 +178,12 @@ function selectionOf(
 // injects it, so the state machines these routes drive (source-ref tokens,
 // generation guards, the reuse predicate) are the real ones.
 function start(script: Partial<PipelineScript> = {}): Harness {
-  const state: CanvasState = {};
+  const workspaceBranch =
+    script.workspaceBranch === undefined ? "main" : script.workspaceBranch;
+  const state: CanvasState =
+    workspaceBranch === null ?
+      {}
+    : { workspacePath: "/ws", workspaceRepo: "octo/app", workspaceBranch };
   const entry: GraphInstanceEntry = { state };
   let entryMissing = false;
   // A controllable clock, so a build record's elapsed time is asserted rather
@@ -280,8 +294,7 @@ function start(script: Partial<PipelineScript> = {}): Harness {
       handoffEntry,
       repo,
       branches,
-      page,
-      progressView
+      { page, progressView }
     ) => {
       handoffs.push({
         repo,
@@ -313,6 +326,7 @@ function start(script: Partial<PipelineScript> = {}): Harness {
       );
     },
     isAuthoringCancelled: async () => false,
+    modelingInFlight: async () => harnessScript.modelingInFlight ?? false,
     readBranchSourceRevision: (_entry, _repo, branch) =>
       harnessScript.readBranchSourceRevision?.(branch) ??
       Promise.resolve(harnessScript.branchSourceCommits?.[branch] ?? ""),
@@ -584,7 +598,10 @@ describe("graph planning workflows", () => {
       const harness = start({
         selections: { main: selectionOf({ content: null }) }
       });
-      const outcome = await harness.run("loadGraph", '{"repo":"octo/app"}');
+      const outcome = await harness.run(
+        "loadGraph",
+        '{"repo":"octo/app","generateModel":true}'
+      );
       expect(outcome.status).toBe(200);
       expect(outcome.payload).toEqual({
         error:
@@ -609,6 +626,445 @@ describe("graph planning workflows", () => {
       ]);
     });
 
+    describe("a branch with no model", () => {
+      it.each([
+        ["loadGraph", "graph"],
+        ["planGraph", "planned"]
+      ] as const)(
+        "offers Generate model from %s instead of starting modeling",
+        async (workflow, view) => {
+          const harness = start({
+            selections: { main: selectionOf({ content: null }) }
+          });
+          const inFlight = vi.spyOn(harness.dependencies, "modelingInFlight");
+
+          const outcome = await harness.run(workflow, '{"repo":"octo/app"}');
+
+          expect(outcome).toMatchObject({
+            status: 200,
+            payload: {
+              modelMissing: appModelMissingMessage("octo/app", "main"),
+              repo: "octo/app",
+              branch: "main"
+            }
+          });
+          expect(outcome.payload.needsAppBicep).toBeUndefined();
+          expect(outcome.payload.error).toBeUndefined();
+          expect(harness.handoffs).toEqual([]);
+          expect(inFlight).toHaveBeenCalledWith(harness.state, "octo/app", [
+            "main"
+          ]);
+          expect(stages(harness.state)).not.toContain("creating_model:running");
+          expect(harness.state.graphProgressRecords?.[view]).toMatchObject({
+            graphProgressActive: false,
+            graphProgressAwaitingModel: false
+          });
+          expect(harness.modelingObservations.count).toBe(0);
+        }
+      );
+
+      it.each([
+        ["loadGraph", "graph"],
+        ["planGraph", "planned"]
+      ] as const)(
+        "waits in %s for a modeling run already under way without starting another",
+        async (workflow, view) => {
+          const harness = start({
+            selections: { main: selectionOf({ content: null }) },
+            modelingInFlight: true
+          });
+
+          const outcome = await harness.run(workflow, '{"repo":"octo/app"}');
+
+          expect(outcome.payload).toEqual({
+            error:
+              "Copilot is generating .radius/app.bicep with the Radius app-model skill.",
+            needsAppBicep: true,
+            repo: "octo/app",
+            branch: "main"
+          });
+          expect(harness.handoffs).toEqual([]);
+          expect(stages(harness.state)).toContain("creating_model:running");
+          expect(harness.state.graphProgressRecords?.[view]).toMatchObject({
+            graphProgressAwaitingModel: true
+          });
+          expect(
+            harness.state.graphProgressRecords?.[view]
+              ?.graphProgressModelingRequested
+          ).toBeUndefined();
+
+          harness.script.modelingInFlight = false;
+          const ended = await harness.run(workflow, '{"repo":"octo/app"}');
+          expect(ended.payload).toMatchObject({
+            modelMissing: appModelMissingMessage("octo/app", "main")
+          });
+          expect(harness.handoffs).toEqual([]);
+        }
+      );
+
+      it.each(["loadGraph", "planGraph"] as const)(
+        "keeps %s waiting on later polls once the user selects Generate model",
+        async (workflow) => {
+          const harness = start({
+            selections: { main: selectionOf({ content: null }) }
+          });
+          const inFlight = vi.spyOn(harness.dependencies, "modelingInFlight");
+
+          const requested = await harness.run(
+            workflow,
+            '{"repo":"octo/app","generateModel":true}'
+          );
+          const poll = await harness.run(workflow, '{"repo":"octo/app"}');
+          const reopened = await harness.run(
+            workflow,
+            '{"repo":"octo/app","restartWait":true}'
+          );
+
+          for (const outcome of [requested, poll, reopened])
+            expect(outcome.payload).toMatchObject({ needsAppBicep: true });
+          expect(harness.handoffs).toHaveLength(3);
+          expect(inFlight).not.toHaveBeenCalled();
+        }
+      );
+
+      it.each(["loadGraph", "planGraph"] as const)(
+        "ends a Generate model request in %s once its turn is sent",
+        async (workflow) => {
+          const harness = start({
+            selections: { main: selectionOf({ content: null }) },
+            modelingInFlight: true
+          });
+          const handoff = vi.spyOn(
+            harness.dependencies,
+            "triggerAppBicepHandoff"
+          );
+
+          await harness.run(
+            workflow,
+            '{"repo":"octo/app","generateModel":true}'
+          );
+          handoff.mock.calls[0]?.[3].onAuthoringSent?.();
+
+          // The run is still under way, so the view waits without asking again.
+          expect(
+            (await harness.run(workflow, '{"repo":"octo/app"}')).payload
+          ).toMatchObject({ needsAppBicep: true });
+          harness.script.modelingInFlight = false;
+          expect(
+            (await harness.run(workflow, '{"repo":"octo/app"}')).payload
+          ).toMatchObject({
+            modelMissing: appModelMissingMessage("octo/app", "main")
+          });
+          expect(handoff).toHaveBeenCalledOnce();
+        }
+      );
+
+      it.each(["loadGraph", "planGraph"] as const)(
+        "says %s is read-only when the read left the worktree, though the cached branch still matches",
+        async (workflow) => {
+          const harness = start({
+            selections: {
+              main: selectionOf({ content: null, fromWorkspace: false })
+            }
+          });
+
+          for (const body of [
+            '{"repo":"octo/app","branch":"main"}',
+            '{"repo":"octo/app","branch":"main","generateModel":true}'
+          ])
+            expect((await harness.run(workflow, body)).payload).toEqual({
+              error: READ_ONLY_MODEL_SELECTION,
+              repo: "octo/app",
+              branch: "main"
+            });
+          expect(harness.handoffs).toEqual([]);
+        }
+      );
+
+      it("asks only for a drift check when a model rendered and for authoring when the user requested one", async () => {
+        const harness = start({
+          selections: { main: selectionOf() },
+          staged: { main: { dir: "", remote: false } },
+          compiled: { main: [] }
+        });
+        const handoff = vi.spyOn(
+          harness.dependencies,
+          "triggerAppBicepHandoff"
+        );
+        await harness.run("loadGraph", '{"repo":"octo/app"}');
+        expect(handoff.mock.calls[0]?.[3].authorMissingModel).toBeUndefined();
+
+        harness.script.selections.main = selectionOf({ content: null });
+        await harness.run(
+          "loadGraph",
+          '{"repo":"octo/app","generateModel":true}'
+        );
+        expect(handoff.mock.calls[1]?.[3]).toMatchObject({
+          userRequested: true,
+          authorMissingModel: true
+        });
+      });
+
+      it.each([
+        [
+          "a missing model",
+          {},
+          {
+            modelMissing: appModelMissingMessage("octo/app", "main"),
+            repo: "octo/app",
+            branch: "main"
+          }
+        ],
+        [
+          "a saved model",
+          { content: "resource app = {}" },
+          { modelChanged: true }
+        ],
+        ["a run under way", { inFlight: true }, { modelChanged: true }],
+        ["an unreadable model", { throws: true }, { modelChanged: true }],
+        ["another branch", { branch: "other" }, { modelChanged: true }],
+        [
+          "a read that left the worktree",
+          { remote: true },
+          { modelChanged: true }
+        ]
+      ] as const)(
+        "answers a read-only model check for %s without building or authoring",
+        async (_case, scenario, expected) => {
+          const branch = "branch" in scenario ? scenario.branch : "main";
+          const harness = start({
+            selections: {
+              [branch]: selectionOf({
+                branch,
+                fromWorkspace: !("remote" in scenario),
+                content: "content" in scenario ? scenario.content : null
+              })
+            },
+            ...("throws" in scenario ?
+              { selectThrows: { main: new Error("unreadable") } }
+            : {}),
+            modelingInFlight: "inFlight" in scenario
+          });
+
+          const outcome = await harness.run(
+            "loadGraph",
+            JSON.stringify({
+              repo: "octo/app",
+              branch,
+              probeModel: true
+            })
+          );
+
+          expect(outcome).toMatchObject({ status: 200, payload: expected });
+          expect(harness.handoffs).toEqual([]);
+          expect(harness.state.graphBuildGeneration).toBeUndefined();
+          expect(harness.state.graphProgressRecords).toBeUndefined();
+          expect(
+            harness.order.filter((step) => !step.startsWith("select:"))
+          ).toEqual([]);
+          expect(harness.branchCommits).toEqual([]);
+        }
+      );
+
+      it.each(["loadGraph", "planGraph"] as const)(
+        "takes a Refresh in %s as consent only when it retries a modeling attempt",
+        async (workflow) => {
+          const harness = start({
+            selections: { main: selectionOf({ content: null }) }
+          });
+          const refresh = '{"repo":"octo/app","retryModeling":true}';
+
+          // A Refresh after a failure that was not modeling, such as a lost
+          // response, offers Generate model instead.
+          expect((await harness.run(workflow, refresh)).payload).toMatchObject({
+            modelMissing: appModelMissingMessage("octo/app", "main")
+          });
+          expect(harness.handoffs).toEqual([]);
+
+          await harness.run(
+            workflow,
+            '{"repo":"octo/app","generateModel":true}'
+          );
+          const view = workflow === "loadGraph" ? "graph" : "planned";
+          const record = harness.state.graphProgressRecords?.[view];
+          if (!record) throw new Error(`Missing ${view} progress record.`);
+          expireGraphProgressWait(record, GRAPH_APP_BICEP_TIMEOUT_MESSAGE);
+
+          // A Refresh of the attempt that timed out tries again.
+          expect((await harness.run(workflow, refresh)).payload).toMatchObject({
+            needsAppBicep: true
+          });
+          expect(harness.handoffs).toHaveLength(2);
+        }
+      );
+
+      it.each(["loadGraph", "planGraph"] as const)(
+        "does not reuse a finished Generate model request in %s after the model is deleted",
+        async (workflow) => {
+          const harness = start({
+            selections: { main: selectionOf({ content: null }) },
+            staged: { main: { dir: "", remote: false } },
+            compiled: { main: [] }
+          });
+          await harness.run(
+            workflow,
+            '{"repo":"octo/app","generateModel":true}'
+          );
+          harness.script.selections.main = selectionOf();
+          await harness.run(workflow, '{"repo":"octo/app"}');
+          harness.script.selections.main = selectionOf({ content: null });
+
+          const refreshed = await harness.run(
+            workflow,
+            '{"repo":"octo/app","retryModeling":true}'
+          );
+
+          expect(refreshed.payload).toMatchObject({
+            modelMissing: appModelMissingMessage("octo/app", "main")
+          });
+          expect(
+            harness.handoffs.filter(({ branches }) => branches === "main")
+          ).toHaveLength(2);
+        }
+      );
+
+      it("takes a Refresh as consent after modeling was stopped", async () => {
+        const harness = start({
+          selections: { main: selectionOf({ content: null }) }
+        });
+        harness.dependencies.isAuthoringCancelled = async () => true;
+
+        expect(
+          (await harness.run("loadGraph", '{"repo":"octo/app"}')).payload
+        ).toMatchObject({ authoringStopped: expect.any(String) });
+        expect(
+          (
+            await harness.run(
+              "loadGraph",
+              '{"repo":"octo/app","retryModeling":true}'
+            )
+          ).payload
+        ).toMatchObject({ needsAppBicep: true });
+        expect(harness.handoffs).toHaveLength(1);
+      });
+
+      it("does not hand off on the first poll after a requested wait runs out", async () => {
+        const harness = start({
+          selections: { main: selectionOf({ content: null }) }
+        });
+        await harness.run(
+          "loadGraph",
+          '{"repo":"octo/app","generateModel":true}'
+        );
+        harness.advanceClock(GRAPH_APP_BICEP_IDLE_TIMEOUT_MS);
+
+        const late = await harness.run("loadGraph", '{"repo":"octo/app"}');
+
+        expect(late.payload).toMatchObject({
+          error: GRAPH_APP_BICEP_TIMEOUT_MESSAGE,
+          appBicepWaitExpired: true
+        });
+        expect(harness.handoffs).toHaveLength(1);
+      });
+
+      it("does not renew an expired requested wait on a late poll", async () => {
+        const harness = start({
+          selections: { main: selectionOf({ content: null }) }
+        });
+        await harness.run(
+          "loadGraph",
+          '{"repo":"octo/app","generateModel":true}'
+        );
+        const record = harness.state.graphProgressRecords?.graph;
+        if (!record) throw new Error("expected graph progress record");
+        expireGraphProgressWait(record, GRAPH_APP_BICEP_TIMEOUT_MESSAGE);
+
+        const late = await harness.run("loadGraph", '{"repo":"octo/app"}');
+
+        expect(late.payload).toMatchObject({
+          error: GRAPH_APP_BICEP_TIMEOUT_MESSAGE,
+          appBicepWaitExpired: true
+        });
+        expect(harness.handoffs).toHaveLength(1);
+      });
+
+      it.each(["loadGraph", "planGraph"] as const)(
+        "reports a %s selection outside the workspace as read-only instead of offering Generate model",
+        async (workflow) => {
+          const harness = start({
+            workspaceBranch: null,
+            selections: { main: selectionOf({ content: null }) }
+          });
+          const inFlight = vi.spyOn(harness.dependencies, "modelingInFlight");
+
+          const outcome = await harness.run(workflow, '{"repo":"octo/app"}');
+          const retried = await harness.run(
+            workflow,
+            '{"repo":"octo/app","retryModeling":true}'
+          );
+
+          expect(retried.payload).toEqual(outcome.payload);
+          expect(outcome.payload).toEqual({
+            error: READ_ONLY_MODEL_SELECTION,
+            repo: "octo/app",
+            branch: "main"
+          });
+          expect(harness.handoffs).toEqual([]);
+          expect(inFlight).not.toHaveBeenCalled();
+        }
+      );
+
+      it("offers Generate model again once a requested wait has expired", async () => {
+        const harness = start({
+          selections: { main: selectionOf({ content: null }) }
+        });
+        await harness.run(
+          "loadGraph",
+          '{"repo":"octo/app","generateModel":true}'
+        );
+        const record = harness.state.graphProgressRecords?.graph;
+        if (!record) throw new Error("expected graph progress record");
+        expireGraphProgressWait(record, GRAPH_APP_BICEP_TIMEOUT_MESSAGE);
+
+        const reopened = await harness.run(
+          "loadGraph",
+          '{"repo":"octo/app","restartWait":true}'
+        );
+
+        expect(reopened.payload).toMatchObject({
+          modelMissing: appModelMissingMessage("octo/app", "main")
+        });
+        expect(harness.handoffs).toHaveLength(1);
+      });
+
+      it.each(["loadGraph", "planGraph"] as const)(
+        "drops a %s answer superseded while checking for a run under way",
+        async (workflow) => {
+          for (const inFlight of [false, true]) {
+            const harness = start({
+              selections: { main: selectionOf({ content: null }) }
+            });
+            harness.dependencies.modelingInFlight = async () => {
+              prepareSourceRefResources(
+                harness.entry,
+                workflow === "loadGraph" ? "graph" : "planned",
+                { repo: "octo/app", branch: "other" }
+              );
+              return inFlight;
+            };
+
+            const outcome = await harness.run(workflow, '{"repo":"octo/app"}');
+
+            expect(outcome).toMatchObject({
+              status: 409,
+              payload: { stale: true }
+            });
+            expect(harness.handoffs).toEqual([]);
+          }
+        }
+      );
+    });
+
     it.each([
       ["loadGraph", "graph", { repo: "octo/app" }],
       ["planGraph", "planned", { repo: "octo/app" }],
@@ -630,8 +1086,11 @@ describe("graph planning workflows", () => {
           harness.dependencies,
           "triggerAppBicepHandoff"
         );
-        await harness.run(workflow, JSON.stringify(request));
-        const isCurrent = handoff.mock.calls[0]?.[5];
+        await harness.run(
+          workflow,
+          JSON.stringify({ ...request, generateModel: true })
+        );
+        const isCurrent = handoff.mock.calls[0]?.[3].isCurrent;
         if (!isCurrent) throw new Error("Missing handoff currency predicate");
         expect(structuredClone(harness.state)).toMatchObject({
           sourceRefSelectionEpochs: { [view]: expect.any(String) },
@@ -673,8 +1132,11 @@ describe("graph planning workflows", () => {
           harness.dependencies,
           "triggerAppBicepHandoff"
         );
-        await harness.run(workflow, JSON.stringify(request));
-        const isCurrent = handoff.mock.calls[0]?.[5];
+        await harness.run(
+          workflow,
+          JSON.stringify({ ...request, generateModel: true })
+        );
+        const isCurrent = handoff.mock.calls[0]?.[3].isCurrent;
         if (!isCurrent) throw new Error("Missing handoff currency predicate");
         prepareSourceRefResources(harness.entry, view, {
           repo: "octo/app",
@@ -711,7 +1173,7 @@ describe("graph planning workflows", () => {
 
       expect(outcome.payload).toEqual({
         error:
-          "Application model generation failed: The configured Recipe rejects the required credential shape. The source revision could not be read. Automatic retry is paused. Click Refresh to retry, or reload to check the source again.",
+          "Application model generation failed: The configured Recipe rejects the required credential shape. The source revision could not be read. Click Refresh to retry.",
         modelingFailed: true,
         appModelAuthoringFailed: true,
         repo: "octo/app",
@@ -871,18 +1333,18 @@ describe("graph planning workflows", () => {
       const result = await harness.run("loadGraph", '{"repo":"octo/app"}');
       expect(result.payload).toMatchObject({
         error: expect.stringContaining(
-          "Automatic retry is paused. Click Refresh"
+          "could not be read. Click Refresh to retry."
         )
       });
       expect(harness.handoffs).toEqual([]);
     });
 
     it.each([
-      [undefined, "change saved source files, update the branch, or click"],
-      ["", "change saved source files, update the branch, or click"],
+      [undefined, "A change to saved source files or the branch also clears"],
+      ["", "A change to saved source files or the branch also clears"],
       [
         '["azure","prod"]',
-        "change saved source files, update the branch or target environment, or click"
+        "A change to saved source files, the branch, or the target environment also clears"
       ]
     ])(
       "offers environment recovery only for an attempt with environment %j",
@@ -949,20 +1411,26 @@ describe("graph planning workflows", () => {
       expect(harness.handoffs).toEqual([]);
       harness.script.branchSourceCommits = { main: "sha-2" };
       const outcome = await harness.run("loadGraph", '{"repo":"octo/app"}');
-      expect(outcome.payload).toMatchObject({ needsAppBicep: true });
-      expect(harness.handoffs).toHaveLength(1);
+      expect(outcome.payload).toMatchObject({
+        modelMissing: appModelMissingMessage("octo/app", "main")
+      });
+      expect(harness.state.appModelFailures).toEqual({});
+      expect(harness.handoffs).toEqual([]);
     });
 
-    it("clears a permanent failure and requests a new attempt once the branch commit changes", async () => {
+    it("clears a permanent failure and offers a new attempt once the branch commit changes", async () => {
       const harness = failedAt("sha-0");
 
       const outcome = await harness.run("loadGraph", '{"repo":"octo/app"}');
 
-      expect(outcome.payload).toMatchObject({ needsAppBicep: true });
-      expect(outcome.payload.modelingFailed).toBeUndefined();
+      expect(outcome.payload).toEqual({
+        modelMissing: appModelMissingMessage("octo/app", "main"),
+        repo: "octo/app",
+        branch: "main"
+      });
       expect(harness.state.appModelFailures).toEqual({});
       expect(harness.state.appModelAttemptTokens).toEqual({});
-      expect(harness.handoffs).toHaveLength(1);
+      expect(harness.handoffs).toEqual([]);
     });
 
     it.each([
@@ -1019,7 +1487,10 @@ describe("graph planning workflows", () => {
         selections: { main: selectionOf({ content: null }) },
         branchPaths: { main: [] }
       });
-      const outcome = await harness.run("loadGraph", '{"repo":"octo/app"}');
+      const outcome = await harness.run(
+        "loadGraph",
+        '{"repo":"octo/app","generateModel":true}'
+      );
       expect(outcome.payload).toMatchObject({ needsAppBicep: true });
       expect(harness.handoffs).toHaveLength(1);
     });
@@ -1056,7 +1527,10 @@ describe("graph planning workflows", () => {
         selections: { main: selectionOf({ content: null }) },
         branchPaths: { main: ["README.md", "services/api/Dockerfile"] }
       });
-      const outcome = await harness.run("loadGraph", '{"repo":"octo/app"}');
+      const outcome = await harness.run(
+        "loadGraph",
+        '{"repo":"octo/app","generateModel":true}'
+      );
       expect(outcome.payload).toMatchObject({ needsAppBicep: true });
       expect(harness.handoffs).toHaveLength(1);
     });
@@ -1070,7 +1544,10 @@ describe("graph planning workflows", () => {
           modelingActivityAtMs: 1_000
         });
 
-        await harness.run("loadGraph", '{"repo":"octo/app"}');
+        await harness.run(
+          "loadGraph",
+          '{"repo":"octo/app","generateModel":true}'
+        );
         harness.advanceClock(GRAPH_APP_BICEP_IDLE_TIMEOUT_MS * 4);
         harness.script.modelingActivityAtMs =
           1_000 + GRAPH_APP_BICEP_IDLE_TIMEOUT_MS * 4;
@@ -1086,7 +1563,10 @@ describe("graph planning workflows", () => {
           selections: { main: selectionOf({ content: null }) }
         });
 
-        await harness.run("loadGraph", '{"repo":"octo/app"}');
+        await harness.run(
+          "loadGraph",
+          '{"repo":"octo/app","generateModel":true}'
+        );
         harness.advanceClock(GRAPH_APP_BICEP_IDLE_TIMEOUT_MS);
         const outcome = await harness.run("loadGraph", '{"repo":"octo/app"}');
 
@@ -1113,7 +1593,10 @@ describe("graph planning workflows", () => {
           modelingActivityAtMs: 1_000
         });
 
-        await harness.run("loadGraph", '{"repo":"octo/app"}');
+        await harness.run(
+          "loadGraph",
+          '{"repo":"octo/app","generateModel":true}'
+        );
         harness.advanceClock(GRAPH_APP_BICEP_IDLE_TIMEOUT_MS);
         const outcome = await harness.run("loadGraph", '{"repo":"octo/app"}');
 
@@ -1127,7 +1610,10 @@ describe("graph planning workflows", () => {
           modelingActivityAtMs: 999
         });
 
-        await harness.run("loadGraph", '{"repo":"octo/app"}');
+        await harness.run(
+          "loadGraph",
+          '{"repo":"octo/app","generateModel":true}'
+        );
         harness.advanceClock(GRAPH_APP_BICEP_MAX_WAIT_MS);
         const outcome = await harness.run("loadGraph", '{"repo":"octo/app"}');
 
@@ -1145,7 +1631,10 @@ describe("graph planning workflows", () => {
           modelingActivityAtMs: 1_000
         });
 
-        await harness.run("loadGraph", '{"repo":"octo/app"}');
+        await harness.run(
+          "loadGraph",
+          '{"repo":"octo/app","generateModel":true}'
+        );
         harness.advanceClock(GRAPH_APP_BICEP_MAX_WAIT_MS);
         const outcome = await harness.run("loadGraph", '{"repo":"octo/app"}');
 
@@ -1159,7 +1648,10 @@ describe("graph planning workflows", () => {
         const harness = start({
           selections: { main: selectionOf({ content: null }) }
         });
-        await harness.run("loadGraph", '{"repo":"octo/app"}');
+        await harness.run(
+          "loadGraph",
+          '{"repo":"octo/app","retryModeling":true}'
+        );
         const record = harness.state.graphProgressRecords?.graph;
         if (!record) throw new Error("expected graph progress record");
         const generation = record?.graphProgressGeneration;
@@ -1184,12 +1676,16 @@ describe("graph planning workflows", () => {
         const harness = start({
           selections: { main: selectionOf({ content: null }) }
         });
-        await harness.run("loadGraph", '{"repo":"octo/app"}');
+        await harness.run(
+          "loadGraph",
+          '{"repo":"octo/app","retryModeling":true}'
+        );
         const record = harness.state.graphProgressRecords?.graph;
         if (!record) throw new Error("expected graph progress record");
         const generation = record.graphProgressGeneration;
         expireGraphProgressWait(record, GRAPH_APP_BICEP_TIMEOUT_MESSAGE);
 
+        harness.script.modelingInFlight = true;
         const outcome = await harness.run(
           "loadGraph",
           '{"repo":"octo/app","restartWait":true}'
@@ -1210,7 +1706,10 @@ describe("graph planning workflows", () => {
         const harness = start({
           selections: { main: selectionOf({ content: null }) }
         });
-        await harness.run("loadGraph", '{"repo":"octo/app"}');
+        await harness.run(
+          "loadGraph",
+          '{"repo":"octo/app","generateModel":true}'
+        );
         let releaseObservation!: (value: number | null) => void;
         let markObservationStarted!: () => void;
         const observationStarted = new Promise<void>((resolve) => {
@@ -1253,12 +1752,18 @@ describe("graph planning workflows", () => {
 
       it("passes the workflow repo and branch to the modeling run probe", async () => {
         const harness = start({
+          workspaceBranch: null,
           selections: { develop: selectionOf({ content: null }) }
+        });
+        Object.assign(harness.state, {
+          workspacePath: "/ws",
+          workspaceRepo: "octo/infra",
+          workspaceBranch: "develop"
         });
 
         await harness.run(
           "loadGraph",
-          '{"repo":"octo/infra","branch":"develop"}'
+          '{"repo":"octo/infra","branch":"develop","generateModel":true}'
         );
 
         expect(harness.modelingObservations.count).toBeGreaterThan(0);
@@ -1286,7 +1791,6 @@ describe("graph planning workflows", () => {
       expect(messages(harness.state)).toEqual([
         "Checking octo/app for .radius/app.bicep.",
         "No application model exists yet.",
-        "Copilot is creating .radius/app.bicep with the Radius app-model skill.",
         UNSUPPORTED_NO_DOCKERFILE_MESSAGE
       ]);
     });
@@ -1864,13 +2368,25 @@ describe("graph planning workflows", () => {
           })
         );
         expect(result.payload).toMatchObject(
-          retries ? { needsAppBicep: true } : { appModelAuthoringFailed: true }
+          retries ?
+            { modelMissing: appModelMissingMessage("octo/app", "main") }
+          : { appModelAuthoringFailed: true }
         );
-        expect(harness.handoffs).toHaveLength(retries ? 1 : 0);
-        if (retries)
-          expect(handoff.mock.calls[0]?.[6]).toBe(
-            JSON.stringify([provider, environment])
-          );
+        expect(harness.handoffs).toEqual([]);
+        if (!retries) return;
+        expect(harness.state.appModelFailures).toEqual({});
+        await harness.run(
+          "planGraph",
+          JSON.stringify({
+            repo: "octo/app",
+            provider,
+            environment,
+            generateModel: true
+          })
+        );
+        expect(handoff.mock.calls[0]?.[3].environmentKey).toBe(
+          JSON.stringify([provider, environment])
+        );
       }
     );
 
@@ -1890,7 +2406,10 @@ describe("graph planning workflows", () => {
         selections: { main: selectionOf({ content: null }) }
       });
 
-      const outcome = await harness.run("planGraph", '{"repo":"octo/app"}');
+      const outcome = await harness.run(
+        "planGraph",
+        '{"repo":"octo/app","generateModel":true}'
+      );
 
       expect(outcome.status).toBe(200);
       expect(outcome.payload).toEqual({
@@ -1947,9 +2466,11 @@ describe("graph planning workflows", () => {
 
       const outcome = await harness.run("planGraph", '{"repo":"octo/app"}');
 
-      expect(outcome.payload).toMatchObject({ needsAppBicep: true });
+      expect(outcome.payload).toMatchObject({
+        modelMissing: appModelMissingMessage("octo/app", "main")
+      });
       expect(harness.state.appModelFailures).toEqual({});
-      expect(harness.handoffs).toHaveLength(1);
+      expect(harness.handoffs).toEqual([]);
     });
 
     it("keeps a permanent authoring failure when the planned view is reloaded", async () => {
@@ -2234,6 +2755,35 @@ describe("graph planning workflows", () => {
         "stage:main",
         "discard:/tmp/staged"
       ]);
+    });
+
+    it.each([
+      ["finds no model", false],
+      ["waits for a run under way", true]
+    ])("keeps the cached plan when a refresh %s", async (_case, inFlight) => {
+      const harness = start({
+        selections: { main: selectionOf({ content: null }) },
+        modelingInFlight: inFlight
+      });
+      Object.assign(harness.state, {
+        plannedResources: [{ id: "cached" }],
+        plannedRepo: "octo/app",
+        plannedBranch: "main",
+        plannedProvider: "azure",
+        plannedEnvironment: ""
+      });
+
+      const outcome = await harness.run(
+        "planGraph",
+        '{"repo":"octo/app","refresh":true}'
+      );
+
+      expect(outcome.payload).toMatchObject(
+        inFlight ?
+          { needsAppBicep: true }
+        : { modelMissing: appModelMissingMessage("octo/app", "main") }
+      );
+      expect(harness.state.plannedResources).toEqual([{ id: "cached" }]);
     });
 
     it("preserves the persisted environment when freshness reconciliation has no loaded selector", async () => {
@@ -2660,7 +3210,7 @@ describe("graph planning workflows", () => {
         expect(outcome.status).toBe(200);
         expect(outcome.payload).toEqual({
           error:
-            "Application model generation failed: The configured Recipe rejects the required credential shape. The source revision could not be read. Automatic retry is paused. Click Refresh to retry, or reload to check the source again.",
+            "Application model generation failed: The configured Recipe rejects the required credential shape. The source revision could not be read. Click Refresh to retry.",
           modelingFailed: true,
           appModelAuthoringFailed: true,
           repo: "octo/app"
@@ -3359,63 +3909,32 @@ describe("graph planning workflows", () => {
       expect(harness.state.plannedRepo).toBeUndefined();
     });
 
-    it("returns a renamed workspace branch before the missing-model retry", async () => {
-      const harness = start({
-        branchResolution: {
-          status: "resolved",
+    it.each(["loadGraph", "planGraph"] as const)(
+      "offers Generate model again for a renamed workspace branch in %s instead of modeling it",
+      async (workflow) => {
+        const harness = start({
+          workspaceBranch: "new-name",
+          branchResolution: {
+            status: "resolved",
+            branch: "new-name",
+            followsWorkspaceBranch: false
+          },
+          selections: { "new-name": selectionOf({ content: null }) }
+        });
+
+        const outcome = await harness.run(
+          workflow,
+          '{"repo":"octo/app","branch":"old-name","followWorkspaceBranch":true,"retryModeling":true}'
+        );
+
+        expect(outcome.payload).toMatchObject({
+          modelMissing: appModelMissingMessage("octo/app", "new-name"),
           branch: "new-name",
-          followsWorkspaceBranch: false
-        },
-        selections: { "new-name": selectionOf({ content: null }) }
-      });
-
-      const outcome = await harness.run(
-        "loadGraph",
-        '{"repo":"octo/app","branch":"old-name","followWorkspaceBranch":true}'
-      );
-
-      expect(outcome.payload).toMatchObject({
-        needsAppBicep: true,
-        branch: "new-name",
-        resolvedBranch: "new-name"
-      });
-      expect(harness.handoffs).toEqual([
-        {
-          repo: "octo/app",
-          branches: "new-name",
-          page: "graph",
-          progressView: "graph",
-          hasEntry: true
-        }
-      ]);
-    });
-
-    it("returns a renamed workspace branch before a planned-model retry", async () => {
-      const harness = start({
-        branchResolution: {
-          status: "resolved",
-          branch: "new-name",
-          followsWorkspaceBranch: false
-        },
-        selections: { "new-name": selectionOf({ content: null }) }
-      });
-
-      const outcome = await harness.run(
-        "planGraph",
-        '{"repo":"octo/app","branch":"old-name","followWorkspaceBranch":true}'
-      );
-
-      expect(outcome.payload).toMatchObject({
-        needsAppBicep: true,
-        branch: "new-name",
-        resolvedBranch: "new-name"
-      });
-      expect(harness.handoffs.at(-1)).toMatchObject({
-        repo: "octo/app",
-        branches: "new-name",
-        progressView: "planned"
-      });
-    });
+          resolvedBranch: "new-name"
+        });
+        expect(harness.handoffs).toEqual([]);
+      }
+    );
 
     it("surfaces a compilation failure as 400 after staging and commits no planned state", async () => {
       const harness = planHarness({
@@ -3525,7 +4044,10 @@ describe("graph planning workflows", () => {
         selections: { main: selectionOf({ content: null }) }
       });
 
-      await harness.run("loadGraph", '{"repo":"octo/app"}');
+      await harness.run(
+        "loadGraph",
+        '{"repo":"octo/app","generateModel":true}'
+      );
 
       expect(
         harness.state.graphProgressRecords?.graph?.graphProgressActive
@@ -3543,7 +4065,10 @@ describe("graph planning workflows", () => {
         selections: { main: selectionOf({ content: null }) }
       });
 
-      await harness.run("loadGraph", '{"repo":"octo/app"}');
+      await harness.run(
+        "loadGraph",
+        '{"repo":"octo/app","generateModel":true}'
+      );
       const generation =
         harness.state.graphProgressRecords?.graph?.graphProgressGeneration;
       const startedAt =
@@ -3571,7 +4096,10 @@ describe("graph planning workflows", () => {
         staged: { main: { dir: "/ws/.radius", remote: false } },
         compiled: { main: [] }
       });
-      await harness.run("loadGraph", '{"repo":"octo/app"}');
+      await harness.run(
+        "loadGraph",
+        '{"repo":"octo/app","generateModel":true}'
+      );
       selections.main = selectionOf();
 
       await harness.run("loadGraph", '{"repo":"octo/app"}');
@@ -3592,6 +4120,7 @@ describe("graph planning workflows", () => {
       let replacement: Promise<GraphWorkflowOutcome> | undefined;
       let replaced = false;
       harness = start({
+        workspaceBranch: "feature/x",
         selections: {
           main: selectionOf(),
           "feature/x": selectionOf({
@@ -3606,7 +4135,7 @@ describe("graph planning workflows", () => {
           replaced = true;
           replacement = harness.run(
             "loadGraph",
-            '{"repo":"octo/app","branch":"feature/x"}'
+            '{"repo":"octo/app","branch":"feature/x","generateModel":true}'
           );
         }
       });
@@ -3635,7 +4164,10 @@ describe("graph planning workflows", () => {
         selections: { main: selectionOf({ content: null }) }
       });
 
-      await harness.run("loadGraph", '{"repo":"octo/app"}');
+      await harness.run(
+        "loadGraph",
+        '{"repo":"octo/app","generateModel":true}'
+      );
       const graphRecord = harness.state.graphProgressRecords?.graph;
       harness.advanceClock(10_000);
 

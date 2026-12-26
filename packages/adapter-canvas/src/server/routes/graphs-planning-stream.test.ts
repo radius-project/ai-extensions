@@ -13,7 +13,10 @@ import {
   type GraphsPlanningStreamDependencies,
   type LoadGraphStreamBicepSelection
 } from "./graphs-planning.js";
-import { GRAPH_MODELING_FAILURE_MESSAGE } from "../../graph-progress-contract.js";
+import {
+  GRAPH_MODELING_FAILURE_MESSAGE,
+  appModelMissingMessage
+} from "../../graph-progress-contract.js";
 import { prepareSourceRefResources } from "../../source-refs.js";
 
 // ── Recorder ─────────────────────────────────────────────────────────────────
@@ -447,7 +450,7 @@ describe("graphs-planning load-graph-stream route", () => {
     expect(recording.ended).toBe(true);
   });
 
-  it("hands off app.bicep generation and streams a needsAppBicep done frame when no bicep exists", async () => {
+  it("streams a missing-model done frame without requesting authoring when no bicep exists", async () => {
     const { deps, calls } = fakes({
       state: {
         workspacePath: "/workspace",
@@ -465,17 +468,14 @@ describe("graphs-planning load-graph-stream route", () => {
     expect(parsed[1]).toEqual({
       event: "done",
       data: {
-        error:
-          "Copilot is generating .radius/app.bicep with the Radius app-model skill.",
-        needsAppBicep: true,
+        modelMissing: appModelMissingMessage(REPO, DEFAULT_BRANCH),
         repo: REPO,
         branch: DEFAULT_BRANCH
       }
     });
-    expect(calls).toContain(
-      `triggerAppBicepHandoff(${REPO}|${DEFAULT_BRANCH})`
+    expect(calls.some((c) => c.startsWith("triggerAppBicepHandoff"))).toBe(
+      false
     );
-    // The compile never runs on the handoff path.
     expect(calls.some((c) => c.startsWith("buildGraphViaRad"))).toBe(false);
   });
 

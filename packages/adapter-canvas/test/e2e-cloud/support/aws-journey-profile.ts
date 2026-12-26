@@ -9,21 +9,36 @@
 //   app is deleted while its bucket has an object. That delete must fail and
 //   keep both, then the test empties the bucket and the retried delete
 //   removes everything (radius-project/radius#14106). Radius retries the
-//   bucket delete for about 41 minutes first, so this runs only when a run
-//   is dispatched by hand, never in the nightly.
+//   bucket delete for about 41 minutes first, so it leaves no room for the
+//   failed-deploy stages, and it runs only in its own weekly run or when
+//   dispatched by hand, never in the nightly.
+// - "force-delete-case": the recipe stage, but after the failed deploy the
+//   app is deleted without a fixed redeploy. Radius can't confirm what the
+//   failed recipe deployment created, so the delete fails
+//   (RecipeCleanupInventoryUnavailable); the canvas then offers force, and
+//   the forced delete must leave nothing (#1301). It runs in its own weekly
+//   run or when dispatched by hand.
 //
 // The recipe stage is on by default, now that the Radius Canvas pins an
 // aws-eks recipe pack with those recipes (#1374) and Radius edge has the
-// released types their connections need (#1373). The S3 case stays off by
-// default. A run overrides either switch with its environment variable.
+// released types their connections need (#1373). The two cases stay off by
+// default. A run overrides each switch with its environment variable.
 
 export const AWS_RECIPE_STAGE_DEFAULT: boolean = true;
 export const AWS_S3_CASE_DEFAULT: boolean = false;
+export const AWS_FORCE_DELETE_CASE_DEFAULT: boolean = false;
 
 export const AWS_RECIPE_STAGE_ENV = "RADIUS_CLOUD_E2E_AWS_RECIPE_STAGE";
 export const AWS_S3_CASE_ENV = "RADIUS_CLOUD_E2E_AWS_S3_CASE";
+export const AWS_FORCE_DELETE_CASE_ENV =
+  "RADIUS_CLOUD_E2E_AWS_FORCE_DELETE_CASE";
 
-export const AWS_JOURNEY_PROFILES = ["baseline", "recipes", "s3-case"] as const;
+export const AWS_JOURNEY_PROFILES = [
+  "baseline",
+  "recipes",
+  "s3-case",
+  "force-delete-case"
+] as const;
 
 export type AwsJourneyProfile = (typeof AWS_JOURNEY_PROFILES)[number];
 
@@ -44,13 +59,23 @@ function readSwitch(
 }
 
 /**
- * Whether the profile runs the failed-deploy stages: a deploy to the second
- * environment that Kubernetes rejects, then its fix and an ordinary delete.
- * The S3 case skips them, because its blocked delete leaves no room for them
- * in the job; the nightly's profile runs them.
+ * Whether the profile runs the failed deploy: a deploy to the second
+ * environment that Kubernetes rejects. The S3 case skips it, because its
+ * blocked delete leaves no room in the job; every other profile runs it, then
+ * removes the app with exactly one of the two recoveries below.
  */
 export function awsRunsFailedDeploy(profile: AwsJourneyProfile): boolean {
   return profile !== "s3-case";
+}
+
+/** Whether the failed deploy is followed by its fix and an ordinary delete. */
+export function awsRunsFixedRedeploy(profile: AwsJourneyProfile): boolean {
+  return profile === "baseline" || profile === "recipes";
+}
+
+/** Whether the failed deploy is followed by a refused delete, then force. */
+export function awsRunsForceDelete(profile: AwsJourneyProfile): boolean {
+  return profile === "force-delete-case";
 }
 
 /** The journey a run's environment asks for. */
@@ -67,10 +92,24 @@ export function resolveAwsJourneyProfile(
     env[AWS_S3_CASE_ENV],
     AWS_S3_CASE_DEFAULT
   );
+  const forceDeleteCase = readSwitch(
+    AWS_FORCE_DELETE_CASE_ENV,
+    env[AWS_FORCE_DELETE_CASE_ENV],
+    AWS_FORCE_DELETE_CASE_DEFAULT
+  );
   if (s3Case && !recipeStage)
     throw new Error(
       `${AWS_S3_CASE_ENV} needs the recipe stage, which deploys the bucket. Set ${AWS_RECIPE_STAGE_ENV} to on too.`
     );
+  if (forceDeleteCase && !recipeStage)
+    throw new Error(
+      `${AWS_FORCE_DELETE_CASE_ENV} runs on the recipe stage, as the nightly does. Set ${AWS_RECIPE_STAGE_ENV} to on too.`
+    );
+  if (s3Case && forceDeleteCase)
+    throw new Error(
+      `${AWS_S3_CASE_ENV} and ${AWS_FORCE_DELETE_CASE_ENV} don't fit in one job. Turn one off; each runs in its own weekly run.`
+    );
   if (s3Case) return "s3-case";
+  if (forceDeleteCase) return "force-delete-case";
   return recipeStage ? "recipes" : "baseline";
 }
