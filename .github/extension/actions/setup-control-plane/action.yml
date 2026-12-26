@@ -40,11 +40,7 @@ runs:
         # deterministic and safe to run in arbitrary repositories.
         K3D_VERSION: v5.9.0
         K3D_INSTALL_SHA256: 0f6bd9a3ab8ea8625843b21657a6538f117975bb2823b73200dc8b92ccc626de
-      run: |
-        curl -sSL "https://raw.githubusercontent.com/k3d-io/k3d/${K3D_VERSION}/install.sh" -o install-k3d.sh
-        echo "${K3D_INSTALL_SHA256}  install-k3d.sh" | sha256sum -c -
-        TAG="${K3D_VERSION}" bash install-k3d.sh
-        rm -f install-k3d.sh
+      run: bash "${GITHUB_ACTION_PATH}/install-k3d.sh"
 
     - name: Create ephemeral Radius control plane cluster
       shell: bash
