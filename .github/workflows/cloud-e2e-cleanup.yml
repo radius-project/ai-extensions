@@ -212,10 +212,13 @@ jobs:
     # A failed Radius application delete fails this job, but reset-fixture
     # reads this instead of the job result: once the direct sweeps and the
     # leak check pass, the delete workflows the fixture branch holds have
-    # nothing left to delete. The legacy and stale-state purges skip when the
-    # Radius delete fails, so only their failure counts.
+    # nothing left to delete. That holds only when no delete run can still be
+    # running, so the Radius step must report that every run it started has
+    # finished. The legacy and stale-state purges skip when the Radius delete
+    # fails, so only their failure counts here. The leak check finds legacy
+    # resource groups, and reset-fixture finds GHCR state, that they leave.
     outputs:
-      resources-deleted: ${{ steps.cluster-workload-cleanup.outcome == 'success' && steps.shared-resource-cleanup.outcome == 'success' && steps.ghcr-state-cleanup.outcome == 'success' && steps.entra-identity-cleanup.outcome == 'success' && steps.deployment-records-cleanup.outcome == 'success' && steps.environment-cleanup.outcome == 'success' && steps.azure-verification.outcome == 'success' && steps.legacy-resource-group-cleanup.outcome != 'failure' && steps.stale-ghcr-state-cleanup.outcome != 'failure' }}
+      resources-deleted: ${{ steps.radius-app-cleanup.outputs.delete-runs-settled == 'true' && steps.cluster-workload-cleanup.outcome == 'success' && steps.shared-resource-cleanup.outcome == 'success' && steps.ghcr-state-cleanup.outcome == 'success' && steps.entra-identity-cleanup.outcome == 'success' && steps.deployment-records-cleanup.outcome == 'success' && steps.environment-cleanup.outcome == 'success' && steps.azure-verification.outcome == 'success' && steps.legacy-resource-group-cleanup.outcome != 'failure' && steps.stale-ghcr-state-cleanup.outcome != 'failure' }}
     permissions:
       actions: read # gh run view for CI-owned resource-group terminal checks
       contents: read # actions/checkout
@@ -294,6 +297,13 @@ jobs:
           set -euo pipefail
           # shellcheck source=build/scripts/cloud-e2e-cleanup-lib.sh
           source build/scripts/cloud-e2e-cleanup-lib.sh
+          # A delete run that failed and finished leaves nothing running, and
+          # a dispatch that GitHub rejected starts no run. Any other failure
+          # (a dispatch with no clear answer, a run this step cannot find, or
+          # a watch that stopped before the run finished) can leave a delete
+          # running, so reset-fixture must not reset the branch under it.
+          unsettled=0
+          trap 'if (( unsettled == 0 )); then settled=true; else settled=false; fi; echo "delete-runs-settled=$settled" >>"$GITHUB_OUTPUT"' EXIT
           cutoff="$CLEANUP_CUTOFF"
           environments="$RUNNER_TEMP/radius-cleanup-environments.json"
           expired_environments="$RUNNER_TEMP/radius-cleanup-expired-environments.json"
@@ -342,13 +352,14 @@ jobs:
               # still existed, and no retry can bring the workflow back.
               cleanup_fail_if_terminal "$dispatch_error" \
                 "Dispatching delete-application.yml for $environment" \
-                "Check that delete-application.yml exists on $DEFAULT_BRANCH in $FIXTURE_REPOSITORY. If the branch was reset to the baseline, the delete workflow is gone. The cluster and Azure sweeps in this run still run, and the later steps delete $environment if those sweeps pass. Do not delete it by hand. Run cleanup a second time to reset the branch (see docs/eng/CLOUD_E2E_RUNBOOK.md)."
+                "Check that delete-application.yml exists on $DEFAULT_BRANCH in $FIXTURE_REPOSITORY. If the branch was reset to the baseline, the delete workflow is gone. The cluster and Azure sweeps in this run still run, and the later steps delete $environment if those sweeps pass. Do not delete it by hand. If this run does not reset the branch, run cleanup a second time (see docs/eng/CLOUD_E2E_RUNBOOK.md)."
               if grep -qi "could not find any workflows" "$dispatch_error"; then
                 cat "$dispatch_error" >&2
-                echo "::error::delete-application.yml does not exist in $FIXTURE_REPOSITORY. A retry cannot fix this, so this step stops now. The cluster and Azure sweeps in this run still run, and the later steps delete $environment if those sweeps pass. Do not delete it by hand. Run cleanup a second time to reset the branch (see docs/eng/CLOUD_E2E_RUNBOOK.md)."
+                echo "::error::delete-application.yml does not exist in $FIXTURE_REPOSITORY. A retry cannot fix this, so this step stops now. The cluster and Azure sweeps in this run still run, and the later steps delete $environment if those sweeps pass. Do not delete it by hand. If this run does not reset the branch, run cleanup a second time (see docs/eng/CLOUD_E2E_RUNBOOK.md)."
                 exit 1
               fi
               cat "$dispatch_error" >&2
+              unsettled=$((unsettled + 1))
               failures+=("dispatch Radius application delete for $environment")
               continue
             fi
@@ -380,6 +391,7 @@ jobs:
               sleep 5
             done
             if [[ -z "$run_id" ]]; then
+              unsettled=$((unsettled + 1))
               failures+=("identify Radius application delete run for $environment")
               continue
             fi
@@ -387,6 +399,13 @@ jobs:
                 --repo "$FIXTURE_REPOSITORY" \
                 --exit-status \
                 --interval 10; then
+              run_status=""
+              if ! run_status="$(gh run view "$run_id" --repo "$FIXTURE_REPOSITORY" --json status --jq .status)" \
+                  || [[ "$run_status" != "completed" ]]; then
+                unsettled=$((unsettled + 1))
+                failures+=("Radius application delete run $run_id for $environment did not finish (status: ${run_status:-unknown})")
+                continue
+              fi
               failures+=("Radius application delete run $run_id for $environment")
               continue
             fi
@@ -1551,10 +1570,14 @@ jobs:
 
       # The age threshold lets a recent leak survive a sweep. This checks,
       # whatever the age, that none of the Azure state the suite creates is
-      # left: the Entra application, workloads on the shared cluster, and the
-      # environment namespace. reset-fixture runs only when this check and
-      # every direct delete pass, and checks every cloud's GitHub state
-      # itself. Any check that cannot complete counts as a failure.
+      # left: the Entra application, workloads on the shared cluster, the
+      # environment namespace, and legacy per-run resource groups. The legacy
+      # purge skips after a failed Radius delete and deletes without waiting,
+      # so only this check shows that those groups are gone. A group that is
+      # still deleting holds back the reset until a later run finds it gone.
+      # reset-fixture runs only when this check and every direct delete pass,
+      # and checks every cloud's GitHub state itself. Any check that cannot
+      # complete counts as a failure.
       - name: Verify no leaked Azure state remains
         id: azure-verification
         if: always() && steps.azure-login.outcome == 'success'
@@ -1562,12 +1585,16 @@ jobs:
           APPLICATION_NAME: ${{ needs.scope.outputs.application-name }}
           FIXTURE_APPLICATION: ${{ needs.scope.outputs.fixture-application }}
           RADIUS_ENVIRONMENT_NAMESPACE: ${{ needs.scope.outputs.radius-environment-namespace }}
+          RESOURCE_GROUP_PREFIX: ${{ needs.scope.outputs.resource-group-prefix }}
+          SHARED_RESOURCE_GROUP: ${{ vars.AIEXT_CLOUD_E2E_RESOURCE_GROUP }}
+          SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
         shell: bash
         run: |
           set -euo pipefail
           # shellcheck source=build/scripts/cloud-e2e-cleanup-lib.sh
           source build/scripts/cloud-e2e-cleanup-lib.sh
           applications="$RUNNER_TEMP/gate-applications.json"
+          groups="$RUNNER_TEMP/gate-resource-groups.json"
           objects="$RUNNER_TEMP/gate-cluster-objects.json"
           findings="$RUNNER_TEMP/gate-findings.txt"
           : >"$findings"
@@ -1577,6 +1604,10 @@ jobs:
             --filter "displayName eq '$APPLICATION_NAME'" \
             --query '[].{id:id,appId:appId,displayName:displayName,createdDateTime:createdDateTime,tags:tags}' \
             -o json >"$applications"
+          timeout 120 az group list \
+            --subscription "$SUBSCRIPTION_ID" \
+            --query "[?starts_with(name, '$RESOURCE_GROUP_PREFIX')].{name:name,tags:tags}" \
+            -o json >"$groups"
           kubectl get "$RADIUS_CLEANUP_KINDS" \
             --all-namespaces \
             --selector radapp.io/environment \
@@ -1586,25 +1617,49 @@ jobs:
           any_age="$(date -u -d "1 day" +%Y-%m-%dT%H:%M:%SZ)"
 
           node --input-type=module - \
-            "$applications" "$objects" \
+            "$applications" "$groups" "$objects" \
             "$ENVIRONMENT_PREFIX" "$APPLICATION_NAME" "$FIXTURE_APPLICATION" \
+            "$RESOURCE_GROUP_PREFIX" "$SHARED_RESOURCE_GROUP" \
             "$any_age" "$findings" <<'NODE'
           import { readFile, writeFile } from "node:fs/promises";
-          const [applicationsFile, objectsFile, environmentPrefix, displayName, application, anyAge, findingsFile] =
-            process.argv.slice(2);
+          const [
+            applicationsFile,
+            groupsFile,
+            objectsFile,
+            environmentPrefix,
+            displayName,
+            application,
+            resourceGroupPrefix,
+            sharedResourceGroup,
+            anyAge,
+            findingsFile
+          ] = process.argv.slice(2);
           // The gate deletes nothing, so it reports all state by name. It does
-          // not need the age, tag, or timestamp checks that make a delete safe.
-          const { selectLeakedClusterWorkloads, selectNamedApplications } = await import(
+          // not need the age or timestamp checks that make a delete safe. It
+          // keeps the resource-group tag check: only tagged groups are the
+          // suite's, and the shared cluster's group is never one of them.
+          const {
+            selectLeakedClusterWorkloads,
+            selectNamedApplications,
+            selectTestResourceGroups
+          } = await import(
             "./packages/adapter-canvas/test/e2e-cloud/support/cloud-cleanup.ts"
           );
-          const [applications, objects] = await Promise.all(
-            [applicationsFile, objectsFile].map(
+          const [applications, groups, objects] = await Promise.all(
+            [applicationsFile, groupsFile, objectsFile].map(
               async (file) => JSON.parse(await readFile(file, "utf8"))
             )
           );
           const findings = [
             ...selectNamedApplications(applications, displayName).map(
               (entry) => `Entra application ${entry.id} (appId ${entry.appId})`
+            ),
+            ...selectTestResourceGroups(
+              groups,
+              resourceGroupPrefix,
+              sharedResourceGroup
+            ).map(
+              (entry) => `Azure resource group ${entry.name} (workflow run ${entry.runId})`
             ),
             ...selectLeakedClusterWorkloads(
               objects,
@@ -1640,7 +1695,7 @@ jobs:
             } >>"$GITHUB_STEP_SUMMARY"
             exit 1
           fi
-          echo "- Verified: no Entra application, cluster workload, or namespace remains" >>"$GITHUB_STEP_SUMMARY"
+          echo "- Verified: no Entra application, legacy resource group, cluster workload, or namespace remains" >>"$GITHUB_STEP_SUMMARY"
 
   # The AWS half. AWS environment names extend the Azure prefix with `aws-`,
   # and each job's selectors take only its own cloud's names, so neither job

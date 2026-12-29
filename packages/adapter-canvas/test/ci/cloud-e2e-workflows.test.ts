@@ -1874,33 +1874,46 @@ describe("cloud-e2e-cleanup.yml", () => {
   });
 
   // The gate deletes nothing, so it must report state that the delete steps
-  // safely skip: an application that setup did not tag, and a Pod whose
-  // Deployment is already gone.
+  // safely skip: an application that setup did not tag, a Pod whose
+  // Deployment is already gone, and a legacy resource group that the purge
+  // skipped or is still deleting.
   it.each([
     {
       case: "untagged application",
       application: true,
       terminatingPod: false,
+      legacyGroup: false,
       findings: ["Entra application untagged-object (appId untagged-app)"]
     },
     {
       case: "terminating Pod of a deleted Deployment",
       application: false,
       terminatingPod: true,
+      legacyGroup: false,
       findings: [
         "cluster ReplicaSet default/web-7d9",
         "cluster Pod default/web-7d9-a"
       ]
     },
     {
+      case: "legacy resource group",
+      application: false,
+      terminatingPod: false,
+      legacyGroup: true,
+      findings: [
+        `Azure resource group ${RESOURCE_GROUP_PREFIX}legacy (workflow run 42)`
+      ]
+    },
+    {
       case: "clean fixture",
       application: false,
       terminatingPod: false,
+      legacyGroup: false,
       findings: []
     }
   ])(
     "runs the Azure gate: $case",
-    async ({ application, terminatingPod, findings }) => {
+    async ({ application, terminatingPod, legacyGroup, findings }) => {
       const workflow = await parseWorkflow(CLEANUP_WORKFLOW);
       const job = workflow.jobs?.["purge-azure"];
       const gate = steps(job).find((step) => step.id === "azure-verification");
@@ -1925,11 +1938,28 @@ describe("cloud-e2e-cleanup.yml", () => {
           ]
         : []
       );
+      // Only the tagged group is the suite's. The shared cluster's group and
+      // an untagged group with the same prefix are never reported.
+      const groups = JSON.stringify([
+        ...(legacyGroup ?
+          [
+            {
+              name: `${RESOURCE_GROUP_PREFIX}legacy`,
+              tags: { "radius-canvas-e2e": "true", "github-run-id": "42" }
+            }
+          ]
+        : []),
+        {
+          name: `${RESOURCE_GROUP_PREFIX}shared`,
+          tags: { "radius-canvas-e2e": "true", "github-run-id": "7" }
+        },
+        { name: `${RESOURCE_GROUP_PREFIX}other`, tags: {} }
+      ]);
       const stubs = [
         shellPrelude(6),
         command.shellFunction,
         'timeout() { shift; "$@"; }',
-        `az() { echo '${applications}'; }`
+        `az() { case "$1 $2" in "ad app") echo '${applications}' ;; "group list") echo '${groups}' ;; *) echo "az stub: unexpected az $*" >&2; return 99 ;; esac; }`
       ].join("\n");
       try {
         const result = await runScript(`${stubs}\n${gate?.run}`, {
@@ -1940,15 +1970,20 @@ describe("cloud-e2e-cleanup.yml", () => {
           ENVIRONMENT_PREFIX: "radtest-",
           FIXTURE_APPLICATION: FIXTURE_APP,
           RADIUS_ENVIRONMENT_NAMESPACE: FIXTURE_NAMESPACE,
-          RADIUS_CLEANUP_KINDS: job?.env?.RADIUS_CLEANUP_KINDS
+          RADIUS_CLEANUP_KINDS: job?.env?.RADIUS_CLEANUP_KINDS,
+          RESOURCE_GROUP_PREFIX,
+          SHARED_RESOURCE_GROUP: `${RESOURCE_GROUP_PREFIX}shared`,
+          SUBSCRIPTION_ID: "00000000-0000-0000-0000-000000000000"
         });
-        expect(result.stderr).not.toMatch(/error|unbound/i);
+        expect(result.stderr).not.toMatch(/error|unbound|unexpected/i);
         expect(result.status).toBe(findings.length > 0 ? 1 : 0);
         for (const finding of findings)
           expect(result.stdout).toContain(`  - ${finding}`);
         if (findings.length === 0)
           expect(result.stdout).not.toContain("Leaked Azure state remains");
         expect(result.stdout).not.toContain("ServiceAccount");
+        expect(result.stdout).not.toContain(`${RESOURCE_GROUP_PREFIX}shared`);
+        expect(result.stdout).not.toContain(`${RESOURCE_GROUP_PREFIX}other`);
       } finally {
         await command.close();
         await rm(directory, { recursive: true, force: true });
@@ -2174,8 +2209,9 @@ describe("cloud-e2e-cleanup.yml", () => {
   });
 
   // Only the Radius application delete may fail when Azure reports that
-  // every resource is gone. Every other delete step and the leak check must
-  // pass; the two that skip after a failed Radius delete must not fail.
+  // every resource is gone, and only when every delete run it started has
+  // finished. Every other delete step and the leak check must pass; the two
+  // that skip after a failed Radius delete must not fail.
   it("reports Azure resources deleted only when every direct delete and the leak check passed", async () => {
     const workflow = await parseWorkflow(CLEANUP_WORKFLOW);
     const job = workflow.jobs?.["purge-azure"] as WorkflowJob & {
@@ -2216,12 +2252,191 @@ describe("cloud-e2e-cleanup.yml", () => {
     expect(output.startsWith("${{ ") && output.endsWith(" }}")).toBe(true);
     expect(output.slice(4, -3).split(" && ").sort()).toEqual(
       [
+        "steps.radius-app-cleanup.outputs.delete-runs-settled == 'true'",
         ...required.map((id) => `steps.${id}.outcome == 'success'`),
         ...notFailed.map((id) => `steps.${id}.outcome != 'failure'`)
       ].sort()
     );
-    expect(output).not.toContain("radius-app-cleanup");
+    expect(output).not.toContain("steps.radius-app-cleanup.outcome");
+
+    const evaluate = (
+      changes: Record<string, { outcome?: string; outputs?: object }>
+    ) =>
+      evaluateWorkflowValue(output, {
+        steps: {
+          "radius-app-cleanup": {
+            outcome: "success",
+            outputs: { "delete-runs-settled": "true" }
+          },
+          ...Object.fromEntries(
+            [...required, ...notFailed].map((id) => [
+              id,
+              { outcome: "success" }
+            ])
+          ),
+          ...changes
+        }
+      });
+    const radiusFailed = {
+      "radius-app-cleanup": {
+        outcome: "failure",
+        outputs: { "delete-runs-settled": "true" }
+      },
+      "legacy-resource-group-cleanup": { outcome: "skipped" },
+      "stale-ghcr-state-cleanup": { outcome: "skipped" }
+    };
+    expect(evaluate({})).toBe(true);
+    // The delete runs failed and finished, and the sweeps removed the rest.
+    expect(evaluate(radiusFailed)).toBe(true);
+    // A delete run that may still be running holds back the reset.
+    expect(
+      evaluate({
+        ...radiusFailed,
+        "radius-app-cleanup": {
+          outcome: "failure",
+          outputs: { "delete-runs-settled": "false" }
+        }
+      })
+    ).toBe(false);
+    // A Radius step that did not run reports nothing, which is not proof.
+    expect(
+      evaluate({ "radius-app-cleanup": { outcome: "skipped", outputs: {} } })
+    ).toBe(false);
+    expect(
+      evaluate({ "legacy-resource-group-cleanup": { outcome: "failure" } })
+    ).toBe(false);
+    // The leak check finds the legacy groups a skipped purge leaves.
+    expect(
+      evaluate({
+        ...radiusFailed,
+        "azure-verification": { outcome: "failure" }
+      })
+    ).toBe(false);
   });
+
+  // The step reports whether any delete run it started can still be running.
+  // A run that failed and finished, or a dispatch that GitHub rejected,
+  // leaves nothing running; every other failure might.
+  it.each([
+    {
+      case: "every delete run succeeded",
+      dispatch: "ok",
+      watch: "ok",
+      view: "completed",
+      status: 0,
+      settled: "true"
+    },
+    {
+      case: "a delete run failed and finished",
+      dispatch: "ok",
+      watch: "fail",
+      view: "completed",
+      status: 1,
+      settled: "true"
+    },
+    {
+      case: "the watch stopped while the run was in progress",
+      dispatch: "ok",
+      watch: "fail",
+      view: "in_progress",
+      status: 1,
+      settled: "false"
+    },
+    {
+      case: "the run status could not be read",
+      dispatch: "ok",
+      watch: "fail",
+      view: "error",
+      status: 1,
+      settled: "false"
+    },
+    {
+      case: "the dispatched run could not be found",
+      dispatch: "ok",
+      watch: "none",
+      view: "completed",
+      status: 1,
+      settled: "false"
+    },
+    {
+      case: "the dispatch had no clear answer",
+      dispatch: "server-error",
+      watch: "ok",
+      view: "completed",
+      status: 1,
+      settled: "false"
+    },
+    {
+      case: "GitHub rejected the dispatch",
+      dispatch: "rejected",
+      watch: "ok",
+      view: "completed",
+      status: 1,
+      settled: "true"
+    }
+  ])(
+    "reports whether Azure delete runs settled: $case",
+    async ({ dispatch, watch, view, status, settled }) => {
+      const workflow = await parseWorkflow(CLEANUP_WORKFLOW);
+      const step = steps(workflow.jobs?.["purge-azure"]).find(
+        (candidate) => candidate.id === "radius-app-cleanup"
+      );
+      const directory = await mkdtemp(path.join(tmpdir(), "azure-delete-"));
+      const output = path.join(directory, "output");
+      const environments = JSON.stringify([
+        {
+          environments: [
+            {
+              name: `${ENVIRONMENT_NAME_PREFIX}abc`,
+              created_at: "2020-01-01T00:00:00Z"
+            }
+          ]
+        }
+      ]);
+      const dispatched = path.join(directory, "dispatched");
+      const stubs = [
+        shellPrelude(6),
+        "sleep() { :; }",
+        "gh() {",
+        '  case "$*" in',
+        `    "api --paginate --slurp repos/"*/environments) echo '${environments}' ;;`,
+        '    "run list "*)',
+        `      if [[ -f '${dispatched}' && '${watch}' != none ]]; then echo '[{"databaseId":101}]'; else echo '[]'; fi ;;`,
+        '    "workflow run "*)',
+        `      case '${dispatch}' in`,
+        `        ok) : >'${dispatched}' ;;`,
+        "        rejected) echo 'HTTP 422: Unprocessable Entity' >&2; return 1 ;;",
+        "        *) echo 'HTTP 502: Bad Gateway' >&2; return 1 ;;",
+        "      esac ;;",
+        `    "run watch "*) [[ '${watch}' == ok ]] ;;`,
+        '    "run view "*)',
+        `      if [[ '${view}' == error ]]; then return 1; fi; echo '${view}' ;;`,
+        '    *) echo "gh stub: unexpected gh $*" >&2; return 99 ;;',
+        "  esac",
+        "}"
+      ].join("\n");
+      try {
+        const result = await runScript(`${stubs}\n${step?.run}`, {
+          PATH: process.env.PATH,
+          RUNNER_TEMP: directory,
+          GITHUB_OUTPUT: output,
+          GITHUB_STEP_SUMMARY: path.join(directory, "summary.md"),
+          CLEANUP_CUTOFF: "2024-01-01T00:00:00Z",
+          ENVIRONMENT_PREFIX: ENVIRONMENT_NAME_PREFIX,
+          FIXTURE_APPLICATION: FIXTURE_APP,
+          FIXTURE_REPOSITORY: "owner/fixture-repo",
+          DEFAULT_BRANCH: "main"
+        });
+        expect(result.stderr).not.toMatch(/unexpected|unbound/i);
+        expect(result.status).toBe(status);
+        expect(await readFile(output, "utf8")).toBe(
+          `delete-runs-settled=${settled}\n`
+        );
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
+    }
+  );
 
   it("reports AWS resources deleted from the sweep's output and the leak check", async () => {
     const workflow = await parseWorkflow(CLEANUP_WORKFLOW);
