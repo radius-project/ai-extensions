@@ -1013,11 +1013,15 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
         });
         providerAvailable = true;
         if (received) {
-          const observed = await send(second.baseUrl);
-          expect(observed.status).toBe(409);
-          expect(await observed.json()).toMatchObject({
-            error: expect.stringContaining("confirm again")
+          // The finished delete's claim is released, and the delete the user
+          // confirmed is sent on that one confirmation.
+          const retried = await send(second.baseUrl);
+          expect(retried.status).toBe(200);
+          expect(await retried.json()).toMatchObject({
+            success: true,
+            runUrl: `https://github.com/${deleteFixtureTarget.repo}/actions/runs/8`
           });
+          expect(sent).toHaveBeenCalledTimes(2);
         } else {
           published = false;
           const recover = (recoveryRunId: unknown, authorize = true) =>
@@ -1052,8 +1056,8 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
           expect(recovered.status).toBe(200);
           expect(await recovered.json()).toMatchObject({ recovered: true });
           expect((await recover(8)).status).toBe(409);
+          expect(sent).toHaveBeenCalledOnce();
         }
-        expect(sent).toHaveBeenCalledOnce();
         expect(run).toHaveBeenCalledWith(
           [
             "api",

@@ -260,27 +260,70 @@ describe("readDeleteResult", () => {
         }
       }
     ]);
-    expect(await readDeleteResult(commands.port, REPO, "8")).toBe(
-      '{"outcome":"failed"}'
-    );
+    expect(await readDeleteResult(commands.port, REPO, "8")).toEqual({
+      result: '{"outcome":"failed"}'
+    });
     expect(commands.commandLines("gh")[0]).toMatch(
       new RegExp(`--repo ${REPO}$`)
     );
   });
 
-  it("answers undefined when the run has no artifact, or it has no result file", async () => {
-    const missing = createFakeCloudCommands([
+  it.each([
+    [
+      "the run has no artifact",
+      { code: 1, stderr: "no artifact matches any of the names\n" },
+      "gh run download failed: no artifact matches any of the names"
+    ],
+    [
+      "GitHub limits the rate",
       {
-        tool: "gh",
-        match: ["run", "download"],
-        respond: { code: 1, stderr: "no artifact matches any of the names" }
-      }
-    ]);
-    expect(await readDeleteResult(missing.port, REPO, "8")).toBeUndefined();
-    const empty = createFakeCloudCommands([
-      { tool: "gh", match: ["run", "download"], respond: { code: 0 } }
-    ]);
-    expect(await readDeleteResult(empty.port, REPO, "8")).toBeUndefined();
+        code: 1,
+        stderr:
+          "HTTP 403: API rate limit exceeded for user ID 17. (https://api.github.com/repos/octo/app/actions/runs/8/artifacts)"
+      },
+      "gh run download failed: HTTP 403: API rate limit exceeded for user ID 17. (https://api.github.com/repos/octo/app/actions/runs/8/artifacts)"
+    ],
+    [
+      "the download prints nothing",
+      { code: 1 },
+      "gh run download failed: exit code 1"
+    ],
+    [
+      "the artifact has no result file",
+      { code: 0 },
+      "the rad-delete-result artifact has no rad-delete-result.json"
+    ]
+  ])(
+    "answers no result, with the reason, when %s",
+    async (_case, respond, problem) => {
+      const commands = createFakeCloudCommands([
+        { tool: "gh", match: ["run", "download"], respond }
+      ]);
+      expect(await readDeleteResult(commands.port, REPO, "8")).toEqual({
+        result: undefined,
+        resultProblem: problem
+      });
+    }
+  );
+
+  it("names the download's error where a judge reports the result missing", async () => {
+    const run = {
+      runId: "8",
+      result: undefined,
+      resultProblem: "gh run download failed: HTTP 403: API rate limit exceeded"
+    };
+    const missing =
+      "Delete workflow run 8's rad-delete-result.json is missing or unreadable (gh run download failed: HTTP 403: API rate limit exceeded).";
+    expect(
+      judgeInventoryRefusedDeleteRun(
+        { ...run, conclusion: "failure" },
+        APP,
+        DEPLOYMENT
+      )
+    ).toEqual([missing]);
+    expect(
+      judgeForcedDeleteRun({ ...run, conclusion: "success" }, APP, DEPLOYMENT)
+    ).toEqual([missing]);
   });
 });
 

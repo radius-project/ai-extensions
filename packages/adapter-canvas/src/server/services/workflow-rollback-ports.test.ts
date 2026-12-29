@@ -565,6 +565,145 @@ describe("writing the revert", () => {
     ).toBe(first);
   });
 
+  describe("after someone else commits between two reverts", () => {
+    const FILES = [WORKFLOW_PATH, "a.yml", "b.yml", "c.yml"];
+
+    function fourFiles() {
+      return createSignedCommitGitHub({
+        repo: REPO,
+        branches: {
+          main: Object.fromEntries(FILES.map((path) => [path, OLD])),
+          "radius/setup": { [WORKFLOW_PATH]: OLD, "a.yml": OLD }
+        }
+      });
+    }
+
+    function portsOn(github: ReturnType<typeof createSignedCommitGitHub>) {
+      return createWorkflowRollbackPorts(async (input) => {
+        const result =
+          input.args[1] === "graphql" ?
+            await github.ports.write(input.stdin ?? "")
+          : await github.ports.read(input.args);
+        return {
+          ok: result.code === 0,
+          status: result.code === 0 ? 200 : null,
+          stdout: result.stdout,
+          stderr: result.stderr
+        };
+      });
+    }
+
+    const expectedHeads = (
+      github: ReturnType<typeof createSignedCommitGitHub>
+    ) =>
+      (
+        github.writes as Array<{
+          variables: { input: { expectedHeadOid: string } };
+        }>
+      ).map((write) => write.variables.input.expectedHeadOid);
+
+    it("reads the branch again and still removes every remaining file", async () => {
+      const github = fourFiles();
+      const ports = portsOn(github);
+      const remove = (path: string) =>
+        ports.deleteFile({
+          repo: REPO,
+          path,
+          branch: "main",
+          blobSha: gitBlobSha(OLD),
+          message: "Roll back"
+        });
+
+      await expect(remove(FILES[0])).resolves.toEqual({ ok: true });
+      const radiusHead = github.head("main");
+      const theirs = github.push("main", { "other.txt": PREVIOUS });
+      for (const path of FILES.slice(1))
+        await expect(remove(path)).resolves.toEqual({ ok: true });
+
+      for (const path of FILES)
+        expect(github.file("main", path)).toBeUndefined();
+      expect(github.file("main", "other.txt")).toBe(PREVIOUS);
+      // Only the first revert after the other commit is refused, once, and
+      // its resend builds on the branch as it is now.
+      expect(github.writes).toHaveLength(5);
+      expect(expectedHeads(github).slice(1, 3)).toEqual([radiusHead, theirs]);
+    });
+
+    it("restores a file on another branch the same way", async () => {
+      const github = fourFiles();
+      const ports = portsOn(github);
+      await expect(
+        ports.deleteFile({
+          repo: REPO,
+          path: "a.yml",
+          branch: "radius/setup",
+          blobSha: gitBlobSha(OLD),
+          message: "Roll back"
+        })
+      ).resolves.toEqual({ ok: true });
+      github.push("radius/setup", { "other.txt": PREVIOUS });
+
+      await expect(
+        ports.restoreFile({
+          repo: REPO,
+          path: WORKFLOW_PATH,
+          branch: "radius/setup",
+          blobSha: gitBlobSha(OLD),
+          contentBase64: PREVIOUS,
+          message: "Restore"
+        })
+      ).resolves.toEqual({ ok: true });
+      expect(github.file("radius/setup", WORKFLOW_PATH)).toBe(PREVIOUS);
+      expect(github.file("radius/setup", "other.txt")).toBe(PREVIOUS);
+    });
+
+    it("leaves a file the other commit changed in place", async () => {
+      const github = fourFiles();
+      const ports = portsOn(github);
+      const remove = (path: string) =>
+        ports.deleteFile({
+          repo: REPO,
+          path,
+          branch: "main",
+          blobSha: gitBlobSha(OLD),
+          message: "Roll back"
+        });
+      await expect(remove(FILES[0])).resolves.toEqual({ ok: true });
+      github.push("main", { "a.yml": PREVIOUS });
+
+      expect(await remove("a.yml")).toEqual({
+        ok: false,
+        detail: `"a.yml" on "main" changed after Radius checked it, so Radius left it in place.`
+      });
+      expect(github.file("main", "a.yml")).toBe(PREVIOUS);
+      expect(github.writes).toHaveLength(2);
+    });
+
+    it("gives up after one fresh read when the branch keeps moving", async () => {
+      const github = fourFiles();
+      const ports = portsOn(github);
+      const remove = (path: string) =>
+        ports.deleteFile({
+          repo: REPO,
+          path,
+          branch: "main",
+          blobSha: gitBlobSha(OLD),
+          message: "Roll back"
+        });
+      await expect(remove(FILES[0])).resolves.toEqual({ ok: true });
+      github.beforeWrite = () => {
+        github.push("main", { "other.txt": PREVIOUS });
+      };
+
+      expect(await remove("a.yml")).toMatchObject({
+        ok: false,
+        detail: expect.stringContaining("Expected branch to point to")
+      });
+      expect(github.writes).toHaveLength(3);
+      expect(github.file("main", "a.yml")).toBe(OLD);
+    });
+  });
+
   it("does not resend on a branch that moved after the read", async () => {
     const { github, ports } = signedRepository();
     github.beforeWrite = () => {

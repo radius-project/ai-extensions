@@ -1534,9 +1534,10 @@ route_verdict() {
 
 # Best effort: finds other HTTPRoutes that the Gateway accepted earlier for
 # the same hostnames and matches, as {leftover, other}. A leftover is the route
-# of a routes resource in this environment's app that the model no longer
-# declares, matched by the resource's output ID. The lookup never decides the
-# verdict, so a failed one only leaves the hint out.
+# of a routes resource in this environment's app that this run's model file
+# does not deploy, matched by the resource's output ID. Another model file of
+# the same app may still deploy it, so it is never called unused. The lookup
+# never decides the verdict, so a failed one only leaves the hint out.
 conflict_candidates() {
     local route_file="$1"
     local all_routes="$2"
@@ -1649,14 +1650,23 @@ collect_conflict_routes() {
     mv "${output}.next" "${output}"
 }
 
+# The advice to delete a routes resource is always conditional: the script
+# reads one model file, and another model file of the same app, or this file
+# with other parameters, may still deploy that resource.
 rejection_message() {
     local app="$1"
     local target="$2"
     local verdict="$3"
     local candidates="$4"
+    local optional="$5"
+    local unnamed="$6"
     jq -r --arg app "${app}" --arg environment "${ENVIRONMENT_NAME}" \
         --arg gateway "${GATEWAY_NAMESPACE}/${GATEWAY_NAME}" \
+        --arg file "${APP_FILE}" --argjson optional "${optional}" \
+        --argjson unnamed "${unnamed}" \
         --argjson candidates "${candidates}" --argjson verdict "${verdict}" '
+      def delete_command($name):
+        "\u0027resource delete Radius.Compute/routes " + $name + " --yes\u0027";
       ($verdict.message // "" | .[0:500]) as $detail |
       ($verdict.reason // "") as $reason |
       ($candidates.leftover // "") as $leftover |
@@ -1673,12 +1683,22 @@ rejection_message() {
       (if $reason != "" then ": " + $reason else "" end) +
       (if $detail != "" then " (" + $detail + ")" else "" end) + "." +
       (if $leftover != "" then
-         " It conflicts with " + $leftover + ", which the model no longer" +
-         " declares, so Radius kept it. Delete it, for example by deploying" +
-         " with rad_commands" +
-         ([$candidates.names[] | " \u0027resource delete" +
-           " Radius.Compute/routes " + . + " --yes\u0027"] | join(" and")) +
-         ", then deploy again."
+         " It conflicts with " + $leftover + ", which " + $file +
+         " does not deploy." +
+         (if ($candidates.names | length) == 1 then
+            " If you renamed or removed that resource, delete it, for" +
+            " example by deploying with rad_commands " +
+            delete_command($candidates.names[0]) + ", then deploy again." +
+            " If another model file deploys it, keep it, and give one of" +
+            " the routes a hostname or a different path."
+          else
+            " Delete each one you renamed or removed, for example by" +
+            " deploying with rad_commands " +
+            ([$candidates.names[] | delete_command(.)] | join(" or ")) +
+            ", then deploy again. Keep any that another model file" +
+            " deploys, and give one of the routes a hostname or a" +
+            " different path."
+          end)
        else "" end) +
       (if $other != "" then
          " It likely conflicts with " + $other +
@@ -1693,7 +1713,19 @@ rejection_message() {
          " another application\u0027s route."
        else
          " Check the route and the Gateway\u0027s listeners."
-       end)
+       end) +
+      (.resourceName as $name |
+       if any($optional[]; . == ($name | ascii_downcase)) then
+         " Its routes resource is behind a condition or loop in " + $file +
+         ", and Radius keeps it after a deploy stops creating it. If this" +
+         " deploy no longer creates it and no other model file deploys" +
+         " it, delete it" +
+         (if $unnamed == 0 then
+            ", for example by deploying with rad_commands " +
+            delete_command($name)
+          else "" end) +
+         ", then deploy again."
+       else "" end)
     ' <<<"${target}"
 }
 
@@ -1873,7 +1905,8 @@ verify_routes() {
         message="$(
             rejection_message "${app}" "${target}" \
                 "$(jq -c 'del(.target, .routeFile)' <<<"${verdict}")" \
-                "${candidates}"
+                "${candidates}" "$(jq -c '.optional' <<<"${identity}")" \
+                "${unnamed}"
         )"
         echo "::error::$(escape_annotation "${message}")"
         rejected="$(

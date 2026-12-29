@@ -617,6 +617,24 @@ describe("cloud-e2e.yml", () => {
       "a dispatch of the S3 case",
       dispatchedRun({ "aws-s3-case": true }),
       "Cloud E2E (S3 case)"
+    ],
+    [
+      "a dispatch on the pinned Radius version",
+      dispatchedRun({ "aws-force-delete-case": true, "radius-version": "" }),
+      "Cloud E2E (force-delete case)"
+    ],
+    [
+      "a dispatch on another Radius version",
+      dispatchedRun({
+        "aws-force-delete-case": true,
+        "radius-version": "v0.63.0-rc.1"
+      }),
+      "Cloud E2E (force-delete case) on Radius v0.63.0-rc.1"
+    ],
+    [
+      "a default dispatch on another Radius version",
+      dispatchedRun({ "radius-version": "v0.62.0" }),
+      "Cloud E2E on Radius v0.62.0"
     ]
   ] as const)(
     "names %s %j, so a release check can find the case it ran",
