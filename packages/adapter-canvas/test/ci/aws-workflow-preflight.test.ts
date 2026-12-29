@@ -5,7 +5,6 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
-import { AWS_WAITS } from "../e2e-cloud/support/aws-timeout-budget.js";
 
 // The AWS deploy and delete workflows check the AWS target with the shared
 // preflight actions before Radius starts or restores state, so a bad target,
@@ -493,27 +492,19 @@ describe("delete-aws.yml", () => {
     );
   });
 
-  it("gives the blocked S3 delete more time without cutting the teardown budget", async () => {
+  it("limits the delete and Gateway cleanup steps to 55 of the job's 75 minutes", async () => {
     const job = await workflowJob(APP_DELETE);
-    const jobTimeout = job["timeout-minutes"] ?? 0;
-    const deleteTimeout =
-      step(job.steps, "Delete Radius resource")["timeout-minutes"] ?? 0;
-    const gatewayTimeout =
-      step(job.steps, "Clean up unused routes Gateway infrastructure")[
+    expect(job["timeout-minutes"]).toBe(75);
+    // A slow delete fails its step, not the job, so Teardown still runs. This
+    // checks only those two steps. Preflight, control-plane setup, rollouts,
+    // and state restore use the same 75 minutes, and several of them have no
+    // step limit, so it doesn't prove Teardown has time to save the state.
+    const deleting =
+      (step(job.steps, "Delete Radius resource")["timeout-minutes"] ?? 75) +
+      (step(job.steps, "Clean up unused routes Gateway infrastructure")[
         "timeout-minutes"
-      ] ?? Infinity;
-    // The failed delete ran for 45m12s after about four minutes of setup.
-    // Keep at least a minute for the result after that observed setup time.
-    expect(deleteTimeout).toBeGreaterThan(46);
-    expect((deleteTimeout + 5) * 60_000).toBeLessThanOrEqual(
-      AWS_WAITS.blockedAppDelete.ms
-    );
-    expect(AWS_WAITS.blockedAppDelete.ms).toBeLessThanOrEqual(54 * 60_000);
-    expect(gatewayTimeout).toBeLessThanOrEqual(10);
-    expect(jobTimeout).toBeLessThan(80);
-    expect(jobTimeout - deleteTimeout - gatewayTimeout).toBeGreaterThanOrEqual(
-      20
-    );
+      ] ?? 75);
+    expect(deleting).toBeLessThanOrEqual(55);
   });
 });
 

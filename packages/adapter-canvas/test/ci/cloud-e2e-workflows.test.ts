@@ -2111,10 +2111,10 @@ describe("cloud-e2e-cleanup.yml", () => {
   });
 
   // Fallback branches and the default branch hold the delete workflows a retry
-  // needs, and neither belongs to one cloud. So both wait for every cloud's
-  // job, and any failed step there keeps them.
-  // The alert treats a skipped job as fine, which is right only while it
-  // waits for every job: a failed cloud job skips reset-fixture.
+  // needs, and neither belongs to one cloud. So both wait until every cloud's
+  // resources are gone, and any failed step there keeps them.
+  // The alert treats a skipped job as fine. reset-fixture skips only when a
+  // cloud job left resources, and that job's failure raises the alert.
   it("alerts on a failure in any cleanup job", async () => {
     const workflow = await parseWorkflow(CLEANUP_WORKFLOW);
     const notify = workflow.jobs?.["notify-scheduled-result"];
@@ -2128,7 +2128,7 @@ describe("cloud-e2e-cleanup.yml", () => {
     );
   });
 
-  it("touches recovery workflows only after every cloud's job succeeded", async () => {
+  it("touches recovery workflows only after every cloud's resources are gone", async () => {
     const workflow = await parseWorkflow(CLEANUP_WORKFLOW);
     const resetJob = workflow.jobs?.["reset-fixture"];
     const reset = resetSteps(workflow);
@@ -2144,10 +2144,18 @@ describe("cloud-e2e-cleanup.yml", () => {
     );
     expect(cloudJobs).toContain("purge-azure");
     expect(resetJob?.needs).toEqual(["scope", ...cloudJobs]);
-    for (const job of cloudJobs)
-      expect(resetJob?.if).toContain(`needs.${job}.result == 'success'`);
-    // No status function, so GitHub also requires every listed need to pass.
-    expect(resetJob?.if).not.toMatch(/always\(\)|failure\(\)|cancelled\(\)/);
+    // A failed Radius delete fails its cloud's job, so the gate reads each
+    // job's resources-deleted output rather than its result. A cancelled run
+    // never resets, and scope must have passed.
+    expect(resetJob?.if).toMatch(/^\$\{\{ !cancelled\(\) && /);
+    expect(resetJob?.if).not.toMatch(/always\(\)|failure\(\)/);
+    expect(resetJob?.if).toContain("needs.scope.result == 'success'");
+    for (const job of cloudJobs) {
+      expect(resetJob?.if).toContain(
+        `needs.${job}.outputs.resources-deleted == 'true'`
+      );
+      expect(resetJob?.if).not.toContain(`needs.${job}.result`);
+    }
     expect(recoverySteps.map((step) => step.name)).toEqual([
       "Purge stale workflow fallback pull requests and branches",
       RESET_STEP
@@ -2163,6 +2171,70 @@ describe("cloud-e2e-cleanup.yml", () => {
     for (const job of ["scope", ...cloudJobs])
       for (const step of steps(workflow.jobs?.[job]))
         expect(step.run ?? "").not.toMatch(/git\/refs|pulls\//);
+  });
+
+  // Only the Radius application delete may fail when Azure reports that
+  // every resource is gone. Every other delete step and the leak check must
+  // pass; the two that skip after a failed Radius delete must not fail.
+  it("reports Azure resources deleted only when every direct delete and the leak check passed", async () => {
+    const workflow = await parseWorkflow(CLEANUP_WORKFLOW);
+    const job = workflow.jobs?.["purge-azure"] as WorkflowJob & {
+      outputs?: Record<string, string>;
+    };
+    const output = job.outputs?.["resources-deleted"] ?? "";
+    const ids = steps(job)
+      .map((step) => step.id)
+      .filter((id): id is string => Boolean(id));
+    const required = [
+      "cluster-workload-cleanup",
+      "shared-resource-cleanup",
+      "ghcr-state-cleanup",
+      "entra-identity-cleanup",
+      "deployment-records-cleanup",
+      "environment-cleanup",
+      "azure-verification"
+    ];
+    const notFailed = [
+      "legacy-resource-group-cleanup",
+      "stale-ghcr-state-cleanup"
+    ];
+    // Every step that deletes or checks has an id, so none is left out.
+    expect(
+      steps(job)
+        .filter((step) => !step.id && step.run)
+        .map((step) => step.name)
+    ).toEqual(["Pick the cleanup cutoff"]);
+    expect(ids.sort()).toEqual(
+      [
+        "azure-login",
+        "app-token",
+        "radius-app-cleanup",
+        ...required,
+        ...notFailed
+      ].sort()
+    );
+    expect(output.startsWith("${{ ") && output.endsWith(" }}")).toBe(true);
+    expect(output.slice(4, -3).split(" && ").sort()).toEqual(
+      [
+        ...required.map((id) => `steps.${id}.outcome == 'success'`),
+        ...notFailed.map((id) => `steps.${id}.outcome != 'failure'`)
+      ].sort()
+    );
+    expect(output).not.toContain("radius-app-cleanup");
+  });
+
+  it("reports AWS resources deleted from the sweep's output and the leak check", async () => {
+    const workflow = await parseWorkflow(CLEANUP_WORKFLOW);
+    const job = workflow.jobs?.["purge-aws"] as WorkflowJob & {
+      outputs?: Record<string, string>;
+    };
+    expect(job.outputs).toEqual({
+      "resources-deleted":
+        "${{ steps.aws-config.outputs.configured == 'false' || (steps.aws-sweep.outputs.resources-deleted == 'true' && steps.aws-verification.outcome == 'success') }}"
+    });
+    const ids = steps(job).map((step) => step.id);
+    expect(ids).toContain("aws-sweep");
+    expect(ids).toContain("aws-verification");
   });
 
   // A deployment record is linked to its environment by name, so deleting the
@@ -3006,8 +3078,9 @@ describe("cloud-e2e-cleanup.yml purge-aws", () => {
     steps((await parseWorkflow(CLEANUP_WORKFLOW)).jobs?.["purge-aws"]);
   const CONFIGURED = "steps.aws-config.outputs.configured == 'true'";
 
-  // reset-fixture has no status function, so a skipped purge-aws would hold
-  // back the Azure reset too. The job always runs; its steps skip instead.
+  // reset-fixture needs purge-aws's resources-deleted output, so a skipped
+  // purge-aws would hold back the Azure reset too. The job always runs; its
+  // steps skip instead.
   it("runs whatever the AWS variables say, and skips its steps until they are set", async () => {
     const workflow = await parseWorkflow(CLEANUP_WORKFLOW);
     const job = workflow.jobs?.["purge-aws"];

@@ -28,8 +28,8 @@ name: Cloud E2E Cleanup
 #
 # Each delete is verified with a bounded wait. A failure that a retry cannot
 # fix, such as a missing permission, stops the step at once. The fixture
-# branch is reset only after every cloud's job succeeds and a final gate finds
-# no leaked state of any age.
+# branch is reset only after every cloud's job reports that all its resources
+# are gone and a final gate finds no leaked state of any age.
 #
 # See docs/eng/CLOUD_E2E_RUNBOOK.md. Like cloud-e2e.yml, this has never
 # executed. The fixture repository and source pin now exist, but the
@@ -77,8 +77,9 @@ env:
 # `scope` reads the suite's pin and confirms the published variable agrees.
 # Each cloud's job then reclaims only its own environments and cloud state.
 # `reset-fixture` handles what no single cloud owns, the fallback branches and
-# the fixture default branch, and runs only when every cloud's job succeeded,
-# so a failed sweep keeps the workflows the next run needs to retry.
+# the fixture default branch, and runs only when every cloud's job reports that
+# all its resources are gone, so a sweep that leaves anything keeps the
+# workflows the next run needs to retry.
 jobs:
   scope:
     name: Resolve the cleanup scope
@@ -207,6 +208,14 @@ jobs:
     # Each delete type now waits until it can verify the object is gone, so
     # the budget is larger than the sum of the delete steps alone.
     timeout-minutes: 45
+    # Whether every Azure resource is gone, by Radius or by the direct sweeps.
+    # A failed Radius application delete fails this job, but reset-fixture
+    # reads this instead of the job result: once the direct sweeps and the
+    # leak check pass, the delete workflows the fixture branch holds have
+    # nothing left to delete. The legacy and stale-state purges skip when the
+    # Radius delete fails, so only their failure counts.
+    outputs:
+      resources-deleted: ${{ steps.cluster-workload-cleanup.outcome == 'success' && steps.shared-resource-cleanup.outcome == 'success' && steps.ghcr-state-cleanup.outcome == 'success' && steps.entra-identity-cleanup.outcome == 'success' && steps.deployment-records-cleanup.outcome == 'success' && steps.environment-cleanup.outcome == 'success' && steps.azure-verification.outcome == 'success' && steps.legacy-resource-group-cleanup.outcome != 'failure' && steps.stale-ghcr-state-cleanup.outcome != 'failure' }}
     permissions:
       actions: read # gh run view for CI-owned resource-group terminal checks
       contents: read # actions/checkout
@@ -401,6 +410,7 @@ jobs:
       # cluster credentials - which would then block every recovery-state step
       # gated on that dispatch succeeding.
       - name: Purge legacy Azure resource groups created by the suite
+        id: legacy-resource-group-cleanup
         if: always() && steps.azure-login.outcome == 'success' && steps.radius-app-cleanup.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1542,9 +1552,9 @@ jobs:
       # The age threshold lets a recent leak survive a sweep. This checks,
       # whatever the age, that none of the Azure state the suite creates is
       # left: the Entra application, workloads on the shared cluster, and the
-      # environment namespace. reset-fixture runs only when this job succeeds,
-      # and checks every cloud's GitHub state itself. Any check that cannot
-      # complete counts as a failure.
+      # environment namespace. reset-fixture runs only when this check and
+      # every direct delete pass, and checks every cloud's GitHub state
+      # itself. Any check that cannot complete counts as a failure.
       - name: Verify no leaked Azure state remains
         id: azure-verification
         if: always() && steps.azure-login.outcome == 'success'
@@ -1642,8 +1652,9 @@ jobs:
   # environment. A failure keeps everything a retry needs.
   #
   # Until the AWS variables are set this job still runs and succeeds with a
-  # notice, rather than being skipped: reset-fixture needs it to succeed, and
-  # a skipped need would hold back the Azure reset too.
+  # notice, rather than being skipped: reset-fixture needs its
+  # resources-deleted output, and a skipped job would hold back the Azure
+  # reset too.
   purge-aws:
     name: Reclaim leaked AWS state
     needs: scope
@@ -1653,6 +1664,12 @@ jobs:
     # for each stale environment, and a lock left by a stopped run takes 10
     # minutes to become removable.
     timeout-minutes: 120
+    # Whether every AWS resource is gone. The sweep sets resources-deleted when
+    # its only failures are Radius application deletes whose resources it then
+    # removed itself, and the leak check must pass too. Until the AWS variables
+    # are set there is nothing to delete.
+    outputs:
+      resources-deleted: ${{ steps.aws-config.outputs.configured == 'false' || (steps.aws-sweep.outputs.resources-deleted == 'true' && steps.aws-verification.outcome == 'success') }}
     permissions:
       contents: read # actions/checkout
       id-token: write # OIDC token exchanged for AWS credentials by configure-aws-credentials
@@ -1769,7 +1786,8 @@ jobs:
       # roles, Pod Identity associations, and app boundaries under the fixture
       # repository's app path, nodes, the deploy role's lock, and its trust
       # subjects, inline policies, and access entries. reset-fixture runs only
-      # when this job succeeds, and checks every cloud's GitHub state itself.
+      # when this check passes and the sweep reports all resources deleted,
+      # and checks every cloud's GitHub state itself.
       - name: Verify no leaked AWS state remains
         id: aws-verification
         if: always() && steps.aws-config.outputs.configured == 'true' && steps.bundle.outcome == 'success' && steps.aws-login.outcome == 'success'
@@ -1790,10 +1808,13 @@ jobs:
       - scope
       - purge-azure
       - purge-aws
-    # Runs only when every cloud's job succeeded. A failed sweep keeps the
-    # fixture branch, its delete workflows, and the fallback branches in place
-    # so the next run can retry.
-    if: github.repository == 'radius-project/ai-extensions' && needs.scope.outputs.configured == 'true' && needs.purge-azure.result == 'success' && needs.purge-aws.result == 'success'
+    # Runs once every cloud's job reports that all its resources are gone,
+    # whether Radius or the direct sweeps deleted them. A cloud job can fail
+    # only because a Radius application delete failed, and still report this.
+    # Any other failure keeps the fixture branch, its delete workflows, and
+    # the fallback branches in place so the next run can retry. The step
+    # below checks every cloud's GitHub state again before the reset.
+    if: ${{ !cancelled() && github.repository == 'radius-project/ai-extensions' && needs.scope.result == 'success' && needs.scope.outputs.configured == 'true' && needs.purge-azure.outputs.resources-deleted == 'true' && needs.purge-aws.outputs.resources-deleted == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -2049,8 +2070,8 @@ jobs:
       # is provably complete. A local or malformed owner is unverifiable and is
       # deliberately left intact. When no lease exists, cleanup acquires its own
       # before touching the mutable default branch. Recovery workflows remain
-      # in place unless every cloud's job and every step before this one
-      # succeeded.
+      # in place unless every cloud's job reported all its resources deleted
+      # and every step before this one succeeded.
       - name: Reset the fixture default branch under the shared lease
         if: always() && steps.app-token.outcome == 'success' && steps.fallback-ref-cleanup.outcome == 'success' && steps.pre-reset-verification.outcome == 'success'
         env:

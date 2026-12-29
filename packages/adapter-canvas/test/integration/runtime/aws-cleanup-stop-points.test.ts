@@ -29,7 +29,10 @@ import {
   tagList,
   type CleanupScenario
 } from "../../support/aws/cleanup-scenario.js";
-import { statePackageName } from "../../e2e-cloud/support/aws-cloud-cleanup.js";
+import {
+  awsResourcesDeleted,
+  statePackageName
+} from "../../e2e-cloud/support/aws-cloud-cleanup.js";
 import type { StopKind } from "../../support/aws/stop-points.js";
 
 // The AWS cleanup sweep, stopped at each outside call in turn: the call
@@ -580,9 +583,10 @@ describe("AWS cleanup sweep with an app boundary step 4 must keep, stopped at ea
 describe("AWS cleanup sweep whose app deletes always fail, stopped at each outside call", () => {
   it("goes on to step 4 for each environment when nothing stops it", async () => {
     const s = await failingDeleteWorld();
-    expect((await runSweep(s)).failures).toEqual(
-      ENVIRONMENTS.map(deleteFailed)
-    );
+    const report = await runSweep(s);
+    expect(report.failures).toEqual(ENVIRONMENTS.map(deleteFailed));
+    // Only the Radius deletes failed, so the fixture branch can be reset.
+    expect(awsResourcesDeleted(report)).toBe(true);
     for (const name of ENVIRONMENTS) {
       expect(retryInputs(s, name)).toEqual([]);
       expect(appResources(s, name)).toEqual([]);
@@ -596,10 +600,17 @@ describe("AWS cleanup sweep whose app deletes always fail, stopped at each outsi
       ENVIRONMENTS.map((name) => [name, retryInputs(s, name)])
     );
     s.outside.arm(at, kind);
+    let first: Awaited<ReturnType<typeof runSweep>> | undefined;
     await s.outside.until(async () => {
-      await runSweep(s);
+      first = await runSweep(s);
     });
     expect(s.outside.calls.filter((call) => call.afterCrash)).toEqual([]);
+    // The sweep reports everything deleted only when no app resource is
+    // left. What step 4 keeps, such as an app boundary or a GitHub
+    // environment, the leak check and reset-fixture's gate find instead.
+    if (first && awsResourcesDeleted(first))
+      for (const name of ENVIRONMENTS)
+        expect(appResources(s, name)).toEqual([]);
     for (const name of ENVIRONMENTS) {
       // While anything of the environment is left, it keeps everything a
       // retry needs, and it loses its GitHub environment only once nothing is.
@@ -616,7 +627,9 @@ describe("AWS cleanup sweep whose app deletes always fail, stopped at each outsi
     // and the sweep still finishes the job.
     nextDay(s);
     const left = ENVIRONMENTS.filter((name) => s.github.environment(name));
-    expect((await runSweep(s)).failures).toEqual(left.map(deleteFailed));
+    const rerun = await runSweep(s);
+    expect(rerun.failures).toEqual(left.map(deleteFailed));
+    expect(awsResourcesDeleted(rerun)).toBe(true);
     expect(await runVerify(s)).toEqual({ findings: [], warnings: [] });
     expect(lookAlikes(s)).toEqual(LOOK_ALIKES);
     for (const name of ENVIRONMENTS) {
