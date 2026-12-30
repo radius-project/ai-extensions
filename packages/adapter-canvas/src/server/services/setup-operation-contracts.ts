@@ -50,7 +50,10 @@ export interface CreateOperationDependencies {
   isAksClusterName(value: unknown): boolean;
   isKubernetesNamespace(value: string): boolean;
   isUuid(value: unknown): boolean;
-  buildStages(options: { includeIdentity: boolean }): unknown;
+  buildStages(options: {
+    includeIdentity: boolean;
+    pluginCloud?: boolean;
+  }): unknown;
   createOperation(input: unknown): OperationRecord;
   claimSelectionHandle(input: {
     instanceId: string;

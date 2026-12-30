@@ -152,6 +152,9 @@ describe("starting setup on a plugin cloud", () => {
         fields: ["key"]
       }
     });
+    expect(saved.stages.map((stage: { label: string }) => stage.label)).toEqual(
+      ["Configure environment", "Check settings and cluster"]
+    );
     expect(JSON.stringify([saved, accepted])).not.toContain("NOT-A-REAL");
     expect(h.pluginCloudSecrets.hold).toHaveBeenCalledWith(
       saved.operationId,

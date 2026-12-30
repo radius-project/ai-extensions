@@ -2091,6 +2091,19 @@ describe("stage inventory", () => {
     expect(stages.map((s) => s.id)).toEqual([STAGE_CONFIGURE_ENVIRONMENT]);
   });
 
+  it("doesn't say a plugin cloud's credentials were verified", () => {
+    const [configure, verify] = buildStages({
+      includeIdentity: false,
+      pluginCloud: true
+    });
+    expect(configure.label).toBe("Configure environment");
+    expect(verify).toEqual({
+      id: STAGE_VERIFY,
+      label: "Check settings and cluster",
+      state: "pending"
+    });
+  });
+
   it("carries provider-neutral ids and human labels as data", () => {
     const stages = buildStages();
     expect(stages.map((s) => s.id)).toEqual([

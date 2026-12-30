@@ -1278,16 +1278,27 @@ const STEP_STATES = Object.freeze([
  * credentials skips it entirely. Presenting a stage that will never run is the
  * checklist-shaped lie the design explicitly rejects, so an omitted stage is
  * absent from the inventory rather than present-and-skipped.
+ *
+ * Verifying a plugin cloud's environment doesn't use its key, so that stage
+ * says what it does check.
  */
 export function buildStages({
   includeIdentity = true,
-  includeVerify = true
+  includeVerify = true,
+  pluginCloud = false
 }: any = {}): any[] {
   const ids = [];
   if (includeIdentity) ids.push(STAGE_AUTHORIZE_IDENTITY);
   ids.push(STAGE_CONFIGURE_ENVIRONMENT);
   if (includeVerify) ids.push(STAGE_VERIFY);
-  return ids.map((id) => ({ id, label: STAGE_LABELS[id], state: "pending" }));
+  return ids.map((id) => ({
+    id,
+    label:
+      pluginCloud && id === STAGE_VERIFY ?
+        "Check settings and cluster"
+      : STAGE_LABELS[id],
+    state: "pending"
+  }));
 }
 
 /**
