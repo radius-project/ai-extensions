@@ -5,6 +5,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { parse as parseYaml } from "yaml";
 import {
+  getPlatform,
   parsePluginCloud,
   PLUGIN_CLOUDS_DIR,
   type PluginCloud
@@ -54,9 +55,11 @@ export async function readPluginClouds(
   try {
     const entries = await fs.readdir(directory, { withFileTypes: true });
     // Regular files only, so a link can't point the Canvas outside the repo.
+    // A built-in cloud's plugin has a file too, which the Canvas doesn't need.
     files = entries
       .filter((entry) => entry.isFile() && entry.name.endsWith(".yaml"))
       .map((entry) => entry.name)
+      .filter((name) => !getPlatform(name.slice(0, -".yaml".length)))
       .sort();
   } catch (error) {
     if (isMissing(error)) return NO_PLUGIN_CLOUDS;

@@ -93,6 +93,16 @@ describe("parsePluginCloud", () => {
     });
   });
 
+  it("takes the plugin's label for a way to sign in", () => {
+    const result = parsePluginCloud({
+      ...FABRIKAM,
+      credentials: [
+        { kind: "apiKeyAndQueues", label: "API key", fields: ["k"] }
+      ]
+    });
+    expect(result.ok && result.cloud.signIns[0].label).toBe("API key");
+  });
+
   // What `rad cloud install` writes for a credential with several fields.
   it("takes the plugin's labels and secret fields, and hides every field without them", () => {
     const fields = ["access_key", "secret_key", "userId"];

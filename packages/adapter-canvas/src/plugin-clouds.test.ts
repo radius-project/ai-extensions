@@ -29,6 +29,8 @@ describe("readPluginClouds", () => {
     await write("fabrikam.yaml", fabrikamDescription());
     await write("adatum.yaml", fabrikamDescription("adatum"));
     await write("README.md", "Clouds this repository uses.");
+    // The Canvas has GCP built in, so its plugin's file isn't a problem.
+    await write("gcp.yaml", fabrikamDescription("gcp"));
     const { clouds, problems } = await readPluginClouds(workspace);
     expect(clouds.map((cloud) => cloud.name)).toEqual(["adatum", "fabrikam"]);
     expect(problems).toEqual([]);

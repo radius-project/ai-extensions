@@ -94,7 +94,7 @@ function parseSignIn(value: unknown): PluginCloudSignIn | string {
   const secret = Array.isArray(value.secret) ? value.secret : names;
   return {
     kind,
-    label: label(kind),
+    label: text(value.label) || label(kind),
     description: text(value.description),
     fields: names.map((name) => ({
       name,
