@@ -2395,7 +2395,7 @@ describe("cloud-e2e-cleanup.yml", () => {
     {
       case: "an older Azure delete run for a deleted environment is unfinished",
       unfinished: "older-azure",
-      status: 0,
+      status: 1,
       settled: "false"
     },
     {
@@ -2407,7 +2407,13 @@ describe("cloud-e2e-cleanup.yml", () => {
     {
       case: "unfinished delete runs could not be listed",
       unfinished: "list-fails",
-      status: 0,
+      status: 1,
+      settled: "false"
+    },
+    {
+      case: "the run listing returned fewer runs than its total",
+      unfinished: "incomplete",
+      status: 1,
       settled: "false"
     },
     {
@@ -2459,20 +2465,32 @@ describe("cloud-e2e-cleanup.yml", () => {
               { databaseId: 101, displayTitle: title }
             ]
           }[discovery] ?? [],
-        recent: [
-          { databaseId: 101, displayTitle: title, status: "completed" },
-          ...(unfinished === "older-azure" ?
-            [{ databaseId: 90, displayTitle: olderTitle, status: "queued" }]
-          : []),
-          ...(unfinished === "aws" ?
-            [{ databaseId: 91, displayTitle: awsTitle, status: "queued" }]
-          : [])
-        ],
-        in_progress:
+        // The last run is on the second page, past the newest runs.
+        runs: [
           {
-            "older-azure": [{ databaseId: 80, displayTitle: olderTitle }],
-            aws: [{ databaseId: 81, displayTitle: awsTitle }]
-          }[unfinished] ?? []
+            total_count: unfinished === "incomplete" ? 3 : 2,
+            workflow_runs: [
+              { id: 101, display_title: title, status: "completed" }
+            ]
+          },
+          {
+            total_count: 2,
+            workflow_runs: [
+              {
+                "older-azure": {
+                  id: 90,
+                  display_title: olderTitle,
+                  status: "queued"
+                },
+                aws: { id: 91, display_title: awsTitle, status: "waiting" }
+              }[unfinished] ?? {
+                id: 92,
+                display_title: olderTitle,
+                status: "completed"
+              }
+            ]
+          }
+        ]
       };
       for (const [name, value] of Object.entries(fixtures))
         await writeFile(
@@ -2492,12 +2510,8 @@ describe("cloud-e2e-cleanup.yml", () => {
         '    "run list "*"--event workflow_dispatch "*"--json databaseId,displayTitle")',
         `      [[ -f '${dispatched}' ]] || return 98`,
         `      if [[ '${discovery}' == list-fails ]]; then return 1; fi; ${fixture("discovered")} ;;`,
-        '    "run list "*"--json databaseId,displayTitle,status")',
-        `      if [[ '${unfinished}' == list-fails ]]; then return 1; fi; ${fixture("recent")} ;;`,
-        '    "run list "*"--status in_progress "*) ' +
-          fixture("in_progress") +
-          " ;;",
-        '    "run list "*"--status "*) echo \'[]\' ;;',
+        '    "api --paginate --slurp repos/owner/fixture-repo/actions/workflows/delete-application.yml/runs?per_page=100&created=%3E%3D"20*Z)',
+        `      if [[ '${unfinished}' == list-fails ]]; then echo 'HTTP 502: Bad Gateway' >&2; return 1; fi; ${fixture("runs")} ;;`,
         '    "workflow run "*)',
         '      [[ "$*" == *"-f correlation_id=azure-cleanup-77-2"* ]] || return 97',
         `      case '${dispatch}' in`,

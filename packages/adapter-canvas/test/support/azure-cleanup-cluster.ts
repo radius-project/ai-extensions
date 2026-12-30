@@ -60,7 +60,7 @@ export function hoursAgo(hours: number): string {
 }
 
 /**
- * Bash functions every script gets: `date` for the two forms the steps use,
+ * Bash functions every script gets: `date` for the forms the steps use,
  * answered from this process's clock, and, on Windows, a `jq` that writes no
  * carriage returns, as the other workflow tests do.
  */
@@ -71,6 +71,7 @@ export function shellPrelude(maxAgeHours: number): string {
     '  case "$*" in',
     `    "-u -d ${maxAgeHours} hours ago ${format}") echo "${hoursAgo(maxAgeHours)}" ;;`,
     `    "-u -d 1 day ${format}") echo "${hoursAgo(-24)}" ;;`,
+    `    "-u -d 36 days ago ${format}") echo "${hoursAgo(36 * 24)}" ;;`,
     '    *) echo "date stub: unexpected date $*" >&2; return 99 ;;',
     "  esac",
     "}",

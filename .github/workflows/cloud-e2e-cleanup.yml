@@ -424,52 +424,39 @@ jobs:
           # A delete run from an earlier cleanup can still be going after that
           # cleanup deleted its environment, so this asks GitHub for every
           # unfinished Azure delete run, not only those for listed
-          # environments. AWS runs are left to the AWS job.
+          # environments. AWS runs are left to the AWS job. GitHub cancels a
+          # run after 35 days, waiting and approval included, so the runs
+          # created in the last 36 days hold every run that can still be
+          # going. The API lists them by creation time across all pages, so a
+          # run can't drop out of the list by changing status.
           if (( unsettled > 0 )); then
             echo "::warning::$unsettled Radius application delete runs may still be running, so this run does not reset the fixture branch."
           else
-            listed=true
-            recent="$RUNNER_TEMP/delete-runs-recent.json"
-            gh run list \
-              --repo "$FIXTURE_REPOSITORY" \
-              --workflow delete-application.yml \
-              --limit 100 \
-              --json databaseId,displayTitle,status >"$recent" || listed=false
-            unfinished_files=()
-            for status in requested queued pending waiting in_progress; do
-              unfinished_files+=("$RUNNER_TEMP/delete-runs-$status.json")
-              gh run list \
-                --repo "$FIXTURE_REPOSITORY" \
-                --workflow delete-application.yml \
-                --status "$status" \
-                --limit 100 \
-                --json databaseId,displayTitle >"${unfinished_files[-1]}" || listed=false
-            done
+            runs="$RUNNER_TEMP/delete-runs.json"
+            since="$(date -u -d '36 days ago' +%Y-%m-%dT%H:%M:%SZ)"
             unfinished=""
-            if [[ "$listed" == true ]] && unfinished="$(
-              node --input-type=module - "$ENVIRONMENT_PREFIX" "$recent" "${unfinished_files[@]}" <<'NODE'
+            if gh api --paginate --slurp \
+                "repos/$FIXTURE_REPOSITORY/actions/workflows/delete-application.yml/runs?per_page=100&created=%3E%3D$since" \
+                >"$runs" && unfinished="$(
+              node --input-type=module - "$ENVIRONMENT_PREFIX" "$runs" <<'NODE'
               import { readFile } from "node:fs/promises";
-              const [prefix, recentFile, ...unfinishedFiles] = process.argv.slice(2);
+              const [prefix, runsFile] = process.argv.slice(2);
               const { selectUnfinishedDeleteRuns } = await import(
                 "./packages/adapter-canvas/test/e2e-cloud/support/cloud-cleanup.ts"
               );
-              const read = async (file) => JSON.parse(await readFile(file, "utf8"));
-              const runs = selectUnfinishedDeleteRuns(
-                await read(recentFile),
-                await Promise.all(unfinishedFiles.map(read)),
-                prefix,
-                100
+              const pages = JSON.parse(await readFile(runsFile, "utf8"));
+              process.stdout.write(
+                selectUnfinishedDeleteRuns(pages, prefix, 1000).join(" ")
               );
-              process.stdout.write(runs.join(" "));
           NODE
             )"; then
               if [[ -z "$unfinished" ]]; then
                 settled=true
               else
-                echo "::warning::Radius application delete runs $unfinished for Azure environments are still going, so this run does not reset the fixture branch."
+                failures+=("Radius application delete runs $unfinished for Azure environments are still running")
               fi
             else
-              echo "::warning::Could not list unfinished Radius application delete runs, so this run does not reset the fixture branch."
+              failures+=("list unfinished Radius application delete runs")
             fi
           fi
 
