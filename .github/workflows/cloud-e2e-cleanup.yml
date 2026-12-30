@@ -214,9 +214,10 @@ jobs:
     # leak check pass, the delete workflows the fixture branch holds have
     # nothing left to delete. That holds only when no delete run can still be
     # running, so the Radius step must report that every run it started has
-    # finished. The legacy and stale-state purges skip when the Radius delete
-    # fails, so only their failure counts here. The leak check finds legacy
-    # resource groups, and reset-fixture finds GHCR state, that they leave.
+    # finished. The legacy purge skips when the Radius delete fails, so only
+    # its failure counts here, and the leak check finds the legacy resource
+    # groups it leaves. The stale-state purge then runs only when the runs
+    # settled and the shared resource group sweep passed.
     outputs:
       resources-deleted: ${{ steps.radius-app-cleanup.outputs.delete-runs-settled == 'true' && steps.cluster-workload-cleanup.outcome == 'success' && steps.shared-resource-cleanup.outcome == 'success' && steps.ghcr-state-cleanup.outcome == 'success' && steps.entra-identity-cleanup.outcome == 'success' && steps.deployment-records-cleanup.outcome == 'success' && steps.environment-cleanup.outcome == 'success' && steps.azure-verification.outcome == 'success' && steps.legacy-resource-group-cleanup.outcome != 'failure' && steps.stale-ghcr-state-cleanup.outcome != 'failure' }}
     permissions:
@@ -297,13 +298,15 @@ jobs:
           set -euo pipefail
           # shellcheck source=build/scripts/cloud-e2e-cleanup-lib.sh
           source build/scripts/cloud-e2e-cleanup-lib.sh
-          # A delete run that failed and finished leaves nothing running, and
-          # a dispatch that GitHub rejected starts no run. Any other failure
-          # (a dispatch with no clear answer, a run this step cannot find, or
-          # a watch that stopped before the run finished) can leave a delete
-          # running, so reset-fixture must not reset the branch under it.
+          # reset-fixture must not reset the branch under a delete run that
+          # can still be running. So this reports settled only at the end,
+          # once every run it started has finished and no other Azure delete
+          # run is unfinished. Any exit before that, including a stop during
+          # a watch, reports false. Each run counts as unsettled from before
+          # its dispatch until it is completed or GitHub rejects the dispatch.
+          settled=false
           unsettled=0
-          trap 'if (( unsettled == 0 )); then settled=true; else settled=false; fi; echo "delete-runs-settled=$settled" >>"$GITHUB_OUTPUT"' EXIT
+          trap 'echo "delete-runs-settled=$settled" >>"$GITHUB_OUTPUT"' EXIT
           cutoff="$CLEANUP_CUTOFF"
           environments="$RUNNER_TEMP/radius-cleanup-environments.json"
           expired_environments="$RUNNER_TEMP/radius-cleanup-expired-environments.json"
@@ -330,68 +333,73 @@ jobs:
 
           deleted=0
           failures=()
+          stopped=0
           while read -r environment; do
             [[ -n "$environment" ]] || continue
-            before="$RUNNER_TEMP/delete-runs-before-$environment.json"
-            after="$RUNNER_TEMP/delete-runs-after-$environment.json"
-            gh run list \
-              --repo "$FIXTURE_REPOSITORY" \
-              --workflow delete-application.yml \
-              --event workflow_dispatch \
-              --limit 100 \
-              --json databaseId >"$before"
+            listing="$RUNNER_TEMP/delete-runs-$environment.json"
+            # The run title carries this ID, so the run found below is this
+            # dispatch's and not the AWS job's or an older one.
+            correlation_id="azure-cleanup-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            title="Radius - Delete $environment [radius:v1 app=$FIXTURE_APPLICATION] $correlation_id"
             dispatch_error="$RUNNER_TEMP/delete-dispatch-$environment.stderr"
+            unsettled=$((unsettled + 1))
             if ! gh workflow run delete-application.yml \
                 --repo "$FIXTURE_REPOSITORY" \
                 --ref "$DEFAULT_BRANCH" \
                 -f "environment=$environment" \
-                -f "application=$FIXTURE_APPLICATION" 2>"$dispatch_error"; then
+                -f "application=$FIXTURE_APPLICATION" \
+                -f "correlation_id=$correlation_id" 2>"$dispatch_error"; then
               # 422 here means delete-application.yml is missing from the
               # default branch or has no workflow_dispatch trigger. That
               # happens when the branch was reset while this environment
               # still existed, and no retry can bring the workflow back.
-              cleanup_fail_if_terminal "$dispatch_error" \
-                "Dispatching delete-application.yml for $environment" \
-                "Check that delete-application.yml exists on $DEFAULT_BRANCH in $FIXTURE_REPOSITORY. If the branch was reset to the baseline, the delete workflow is gone. The cluster and Azure sweeps in this run still run, and the later steps delete $environment if those sweeps pass. Do not delete it by hand. If this run does not reset the branch, run cleanup a second time (see docs/eng/CLOUD_E2E_RUNBOOK.md)."
+              # GitHub started no run, so the step stops dispatching but
+              # still checks for other unfinished runs below.
+              if ! (cleanup_fail_if_terminal "$dispatch_error" \
+                  "Dispatching delete-application.yml for $environment" \
+                  "Check that delete-application.yml exists on $DEFAULT_BRANCH in $FIXTURE_REPOSITORY. If the branch was reset to the baseline, the delete workflow is gone. The cluster and Azure sweeps in this run still run, and the later steps delete $environment if those sweeps pass. Do not delete it by hand. If this run does not reset the branch, run cleanup a second time (see docs/eng/CLOUD_E2E_RUNBOOK.md)."); then
+                unsettled=$((unsettled - 1))
+                stopped=1
+                break
+              fi
               if grep -qi "could not find any workflows" "$dispatch_error"; then
                 cat "$dispatch_error" >&2
                 echo "::error::delete-application.yml does not exist in $FIXTURE_REPOSITORY. A retry cannot fix this, so this step stops now. The cluster and Azure sweeps in this run still run, and the later steps delete $environment if those sweeps pass. Do not delete it by hand. If this run does not reset the branch, run cleanup a second time (see docs/eng/CLOUD_E2E_RUNBOOK.md)."
-                exit 1
+                unsettled=$((unsettled - 1))
+                stopped=1
+                break
               fi
               cat "$dispatch_error" >&2
-              unsettled=$((unsettled + 1))
               failures+=("dispatch Radius application delete for $environment")
               continue
             fi
 
             run_id=""
             for _ in {1..24}; do
+              sleep 5
               gh run list \
                 --repo "$FIXTURE_REPOSITORY" \
                 --workflow delete-application.yml \
                 --event workflow_dispatch \
                 --limit 100 \
-                --json databaseId >"$after"
-              run_id="$(
-                node --input-type=module - "$before" "$after" <<'NODE'
+                --json databaseId,displayTitle >"$listing" || continue
+              if ! run_id="$(
+                node --input-type=module - "$listing" "$title" <<'NODE'
                 import { readFile } from "node:fs/promises";
-                const [beforeFile, afterFile] = process.argv.slice(2);
-                const { findNewWorkflowRunId, readWorkflowRunIds } = await import(
+                const [listingFile, title] = process.argv.slice(2);
+                const { findRunByTitle } = await import(
                   "./packages/adapter-canvas/test/e2e-cloud/support/workflow-run-discovery.ts"
                 );
-                const [before, after] = await Promise.all(
-                  [beforeFile, afterFile].map(async (file) =>
-                    readWorkflowRunIds(JSON.parse(await readFile(file, "utf8")))
-                  )
-                );
-                process.stdout.write(findNewWorkflowRunId(before, after) ?? "");
+                const listing = JSON.parse(await readFile(listingFile, "utf8"));
+                process.stdout.write(findRunByTitle(listing, title) ?? "");
           NODE
-              )"
+              )"; then
+                run_id=""
+                break
+              fi
               [[ -n "$run_id" ]] && break
-              sleep 5
             done
             if [[ -z "$run_id" ]]; then
-              unsettled=$((unsettled + 1))
               failures+=("identify Radius application delete run for $environment")
               continue
             fi
@@ -402,17 +410,73 @@ jobs:
               run_status=""
               if ! run_status="$(gh run view "$run_id" --repo "$FIXTURE_REPOSITORY" --json status --jq .status)" \
                   || [[ "$run_status" != "completed" ]]; then
-                unsettled=$((unsettled + 1))
                 failures+=("Radius application delete run $run_id for $environment did not finish (status: ${run_status:-unknown})")
                 continue
               fi
+              unsettled=$((unsettled - 1))
               failures+=("Radius application delete run $run_id for $environment")
               continue
             fi
+            unsettled=$((unsettled - 1))
             deleted=$((deleted + 1))
           done < <(jq -r '.[]' "$expired_environments")
 
+          # A delete run from an earlier cleanup can still be going after that
+          # cleanup deleted its environment, so this asks GitHub for every
+          # unfinished Azure delete run, not only those for listed
+          # environments. AWS runs are left to the AWS job.
+          if (( unsettled > 0 )); then
+            echo "::warning::$unsettled Radius application delete runs may still be running, so this run does not reset the fixture branch."
+          else
+            listed=true
+            recent="$RUNNER_TEMP/delete-runs-recent.json"
+            gh run list \
+              --repo "$FIXTURE_REPOSITORY" \
+              --workflow delete-application.yml \
+              --limit 100 \
+              --json databaseId,displayTitle,status >"$recent" || listed=false
+            unfinished_files=()
+            for status in requested queued pending waiting in_progress; do
+              unfinished_files+=("$RUNNER_TEMP/delete-runs-$status.json")
+              gh run list \
+                --repo "$FIXTURE_REPOSITORY" \
+                --workflow delete-application.yml \
+                --status "$status" \
+                --limit 100 \
+                --json databaseId,displayTitle >"${unfinished_files[-1]}" || listed=false
+            done
+            unfinished=""
+            if [[ "$listed" == true ]] && unfinished="$(
+              node --input-type=module - "$ENVIRONMENT_PREFIX" "$recent" "${unfinished_files[@]}" <<'NODE'
+              import { readFile } from "node:fs/promises";
+              const [prefix, recentFile, ...unfinishedFiles] = process.argv.slice(2);
+              const { selectUnfinishedDeleteRuns } = await import(
+                "./packages/adapter-canvas/test/e2e-cloud/support/cloud-cleanup.ts"
+              );
+              const read = async (file) => JSON.parse(await readFile(file, "utf8"));
+              const runs = selectUnfinishedDeleteRuns(
+                await read(recentFile),
+                await Promise.all(unfinishedFiles.map(read)),
+                prefix,
+                100
+              );
+              process.stdout.write(runs.join(" "));
+          NODE
+            )"; then
+              if [[ -z "$unfinished" ]]; then
+                settled=true
+              else
+                echo "::warning::Radius application delete runs $unfinished for Azure environments are still going, so this run does not reset the fixture branch."
+              fi
+            else
+              echo "::warning::Could not list unfinished Radius application delete runs, so this run does not reset the fixture branch."
+            fi
+          fi
+
           echo "- Radius applications deleted: $deleted" >>"$GITHUB_STEP_SUMMARY"
+          if (( stopped == 1 )); then
+            exit 1
+          fi
           if (( ${#failures[@]} > 0 )); then
             printf 'Radius application cleanup failures:\n' >&2
             printf '  - %s\n' "${failures[@]}" >&2
@@ -893,7 +957,11 @@ jobs:
           fi
 
       # A retry of the Radius delete needs this state, so it stays while the
-      # cluster sweep fails, as the identity and environment below do.
+      # cluster sweep fails, as the identity and environment below do. A
+      # failed delete run that restored this state saves it again as it ends,
+      # so the orphan sweep below sees it as new and skips it. Once no delete
+      # run can still be running and the cluster and shared resource group
+      # sweeps have removed what it describes, no retry needs it, so it goes.
       #
       # The package credential is deliberately separate from the installation
       # token. cloud-e2e.yml mints its journey token without permission inputs,
@@ -901,7 +969,7 @@ jobs:
       # Packages write here would hand package-write to the journey token too.
       - name: Purge stale GHCR deployment state
         id: stale-ghcr-state-cleanup
-        if: always() && steps.app-token.outcome == 'success' && steps.cluster-workload-cleanup.outcome == 'success' && steps.radius-app-cleanup.outcome == 'success'
+        if: always() && steps.app-token.outcome == 'success' && steps.cluster-workload-cleanup.outcome == 'success' && (steps.radius-app-cleanup.outcome == 'success' || (steps.radius-app-cleanup.outputs.delete-runs-settled == 'true' && steps.shared-resource-cleanup.outcome == 'success'))
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           GH_PACKAGES_TOKEN: ${{ secrets.GH_RAD_CI_BOT_PAT }}

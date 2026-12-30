@@ -369,6 +369,58 @@ export function selectPrefixedEnvironments(
   return prefixedEnvironmentEntries(payload, prefix).map((entry) => entry.name);
 }
 
+// The title delete-application.yml gives each run: `run-name` there starts
+// with the environment, then the application marker.
+const DELETE_RUN_TITLE = /^Radius - Delete (\S+) \[/;
+
+/**
+ * The delete-application.yml runs for environments the prefix selects that
+ * have not finished, whatever environments still exist.
+ *
+ * `recent` is one `gh run list` of the newest runs with their status, so a
+ * run that moves between unfinished statuses can't slip past. Each entry of
+ * `unfinished` is one listing filtered to a status that hasn't finished. A
+ * full one can hide more runs, so it throws. A run with no readable title
+ * can't be shown to be another cloud's, so it counts.
+ */
+export function selectUnfinishedDeleteRuns(
+  recent: unknown,
+  unfinished: unknown,
+  prefix: string,
+  limit: number
+): string[] {
+  if (!prefix.trim())
+    throw new Error(
+      "An environment prefix is required to select unfinished delete runs."
+    );
+  const runs = requireArray(recent, "The recent workflow run listing")
+    .map(asRecord)
+    .filter((run) => run?.status !== "completed");
+  for (const listing of requireArray(unfinished, "The unfinished listings")) {
+    const entries = requireArray(listing, "An unfinished workflow run listing");
+    if (entries.length >= limit)
+      throw new Error(
+        `${entries.length} delete-application.yml runs share one unfinished status, so some may not be listed.`
+      );
+    runs.push(...entries.map(asRecord));
+  }
+  const ids = new Set<string>();
+  for (const run of runs) {
+    const environment = DELETE_RUN_TITLE.exec(
+      requireString(run?.displayTitle)
+    )?.[1];
+    if (environment !== undefined && !ownedByPrefix(environment, prefix))
+      continue;
+    const id = run?.databaseId;
+    ids.add(
+      typeof id === "number" && Number.isSafeInteger(id) && id > 0 ?
+        String(id)
+      : "with no ID"
+    );
+  }
+  return [...ids];
+}
+
 // Deleting a GitHub Environment does not delete the deployment records that
 // reference it: the link is the environment *name*, not an id, so the records
 // outlive the environment and accumulate forever. The extension never deletes

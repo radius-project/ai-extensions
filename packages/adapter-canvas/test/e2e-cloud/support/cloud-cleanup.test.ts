@@ -14,6 +14,7 @@ import {
   selectReclaimableGroupResources,
   selectOpenPullRequestHeadRefs,
   selectPrefixedEnvironments,
+  selectUnfinishedDeleteRuns,
   selectStaleStatePackages,
   selectStatePackages,
   selectTestResourceGroups,
@@ -297,6 +298,109 @@ describe("selectExpiredEnvironments", () => {
   });
 });
 
+describe("selectUnfinishedDeleteRuns", () => {
+  const title = (environment: string) =>
+    `Radius - Delete ${environment} [radius:v1 app=todo] azure-cleanup-1-1`;
+
+  // An older cleanup can lose its watch, then delete the environment, so the
+  // check must find its run from the run list, not from the environments.
+  it("selects unfinished Azure delete runs from every listing, once each", () => {
+    expect(
+      selectUnfinishedDeleteRuns(
+        [
+          {
+            databaseId: 1,
+            displayTitle: title("radtest-a"),
+            status: "completed"
+          },
+          { databaseId: 2, displayTitle: title("radtest-b"), status: "queued" },
+          {
+            databaseId: 3,
+            displayTitle: title("radtest-aws-c"),
+            status: "queued"
+          }
+        ],
+        [
+          [{ databaseId: 2, displayTitle: title("radtest-b") }],
+          [{ databaseId: 4, displayTitle: title("radtest-gone") }],
+          [{ databaseId: 5, displayTitle: title("production") }]
+        ],
+        "radtest-",
+        100
+      )
+    ).toEqual(["2", "4"]);
+  });
+
+  it("selects only AWS runs for the AWS prefix", () => {
+    expect(
+      selectUnfinishedDeleteRuns(
+        [],
+        [
+          [
+            { databaseId: 3, displayTitle: title("radtest-aws-c") },
+            { databaseId: 4, displayTitle: title("radtest-b") }
+          ]
+        ],
+        "radtest-aws-",
+        100
+      )
+    ).toEqual(["3"]);
+  });
+
+  it("counts a run whose title or ID cannot be read", () => {
+    expect(
+      selectUnfinishedDeleteRuns(
+        [{ databaseId: 6, displayTitle: 42, status: "in_progress" }, null],
+        [[{ databaseId: 0, displayTitle: title("radtest-a") }]],
+        "radtest-",
+        100
+      )
+    ).toEqual(["6", "with no ID"]);
+  });
+
+  it("returns nothing when every run has finished", () => {
+    expect(
+      selectUnfinishedDeleteRuns(
+        [
+          {
+            databaseId: 1,
+            displayTitle: title("radtest-a"),
+            status: "completed"
+          }
+        ],
+        [[], []],
+        "radtest-",
+        100
+      )
+    ).toEqual([]);
+  });
+
+  it("rejects a full listing, malformed input, and a blank prefix", () => {
+    const listing = (count: number) =>
+      Array.from({ length: count }, (_, index) => ({
+        databaseId: index + 1,
+        displayTitle: title("radtest-aws-c")
+      }));
+    expect(selectUnfinishedDeleteRuns([], [listing(2)], "radtest-", 3)).toEqual(
+      []
+    );
+    expect(() =>
+      selectUnfinishedDeleteRuns([], [listing(3)], "radtest-", 3)
+    ).toThrow("3 delete-application.yml runs share one unfinished status");
+    expect(() => selectUnfinishedDeleteRuns({}, [], "radtest-", 3)).toThrow(
+      "The recent workflow run listing did not return a JSON array."
+    );
+    expect(() => selectUnfinishedDeleteRuns([], {}, "radtest-", 3)).toThrow(
+      "The unfinished listings did not return a JSON array."
+    );
+    expect(() => selectUnfinishedDeleteRuns([], [{}], "radtest-", 3)).toThrow(
+      "An unfinished workflow run listing did not return a JSON array."
+    );
+    expect(() => selectUnfinishedDeleteRuns([], [], " ", 3)).toThrow(
+      "An environment prefix is required"
+    );
+  });
+});
 describe("selectPrefixedEnvironments", () => {
   // A cleanup with max_age_hours=0 and the clean-slate check both need every
   // leaked environment, so age and unreadable timestamps must not hide one.
