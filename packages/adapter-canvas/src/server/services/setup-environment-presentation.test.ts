@@ -60,7 +60,8 @@ describe("Canvas setup failure presentation", () => {
       errorMessage: String,
       login: "selected",
       credentialSource: "injected" as const,
-      verifyWorkflowFile: "verify.yml"
+      verifyWorkflowFile: "verify.yml",
+      provider: "azure"
     };
     expect(presentSetupVerificationSkip({ kind: "merge", reason: "" })).toBe(
       "Credential verification will run automatically once the workflows are on the default branch."
