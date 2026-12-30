@@ -202,6 +202,19 @@ jobs:
           name: ${{ inputs.name }}
           force: ${{ inputs.force }}
 
+      - name: Check that nothing of the application is left
+        if: ${{ inputs.resource_type == 'application' }}
+        uses: radius-project/ai-extensions/.github/extension/actions/plugin-cloud@{{RADIUS_REF}}
+        with:
+          mode: check-deleted
+          application: ${{ inputs.name }}
+          cloud: ${{ vars.RADIUS_CLOUD }}
+          image: ${{ vars.RADIUS_CLOUD_IMAGE }}
+          scope: ${{ vars.RADIUS_CLOUD_SCOPE }}
+          credential: ${{ vars.RADIUS_CLOUD_CREDENTIAL }}
+          credential-fields: ${{ vars.RADIUS_CLOUD_CREDENTIAL_FIELDS }}
+          namespace: ${{ vars.KUBERNETES_NAMESPACE }}
+
       - name: Discard the deleted application's deployed graph
         if: ${{ inputs.resource_type == 'application' }}
         uses: radius-project/ai-extensions/.github/extension/actions/discard-deploy-status@{{RADIUS_REF}}

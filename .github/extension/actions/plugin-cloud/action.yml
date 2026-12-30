@@ -10,6 +10,9 @@
 #   install   run the plugin in Radius, register the key, and add the resource
 #             types the cloud's recipe pack needs. With an environment, also
 #             create or update it in Radius and deploy the pack.
+#   check-deleted
+#             after an application's delete, fail and name each resource that
+#             Radius still has recorded for it.
 #   forget    delete the key and kubeconfig files. A self-hosted runner outlives
 #             its jobs.
 name: Radius - Plugin cloud
@@ -17,7 +20,7 @@ description: Check a plugin cloud's settings, run its plugin in Radius, and regi
 
 inputs:
   mode:
-    description: check, install, or forget.
+    description: check, install, check-deleted, or forget.
     required: true
   secrets-file:
     description: >-
@@ -57,6 +60,10 @@ inputs:
     default: ""
   environment:
     description: install only. The Radius environment to create or update. Empty leaves environments alone.
+    required: false
+    default: ""
+  application:
+    description: check-deleted only. The deleted application's name.
     required: false
     default: ""
   recipe-pack:
@@ -114,6 +121,7 @@ runs:
         KUBERNETES_NAMESPACE: ${{ inputs.namespace }}
         RADIUS_CLOUD_TEST_SERVERS: ${{ inputs.test-servers }}
         ENVIRONMENT: ${{ inputs.environment }}
+        APPLICATION: ${{ inputs.application }}
         RADIUS_CLOUD_RECIPE_PACK: ${{ inputs.recipe-pack }}
         APP_FILE: ${{ inputs.app-file }}
         BUILD_REGISTRY: ${{ inputs.build-registry }}

@@ -23,6 +23,9 @@ cat >"${TEMP_DIR}/bin/kubectl" <<'STUB'
 #!/bin/bash
 case "$*" in
     *"config view"*) cat "${KUBECONFIG_JSON}" ;;
+    "get pods -n radius-system"*) printf '%s' "${DATABASE_POD-database-0}" ;;
+    *"psql -U radius -d dynamic_rp"*) [[ -z "${DATABASE_DOWN:-}" ]] || exit 2; printf '%s' "${LEFTOVERS:-}" ;;
+    *"psql -U radius"*) ;;
     *"can-i create deployments.apps"*) echo "${CAN_DEPLOY:-yes}" ;;
     *"can-i"*) echo "${CAN_MANAGE_GATEWAY:-no}" ;;
     *) exit 1 ;;
@@ -255,6 +258,18 @@ test_test_servers_change_the_registry_and_endpoint() {
     grep -q "not to the real cloud" "${TEMP_DIR}/run/summary" || fail "the summary doesn't say test servers were used"
 }
 
+test_check_deleted_fails_and_names_what_is_left() {
+    reset
+    run check-deleted APPLICATION=shop >/dev/null || fail "refused a complete delete"
+    local output left="queues/jobs in the cloud as Fabrikam.Queues/Queue/jobs-1"
+    output="$(run check-deleted APPLICATION=shop "LEFTOVERS=${left}" 2>&1)" && fail "passed with a resource left"
+    grep -qF "Not deleted: ${left}" <<<"${output}" || fail "didn't name the resource: ${output}"
+    run check-deleted APPLICATION=shop DATABASE_DOWN=1 >/dev/null 2>&1 && fail "passed without reading the records"
+    run check-deleted APPLICATION=shop DATABASE_POD= >/dev/null 2>&1 && fail "passed without a database"
+    run check-deleted "APPLICATION=shop' OR true" >/dev/null 2>&1 && fail "took a bad application name"
+    return 0
+}
+
 test_forget_deletes_the_key_and_kubeconfig() {
     reset
     run check >/dev/null
@@ -273,5 +288,6 @@ test_install_for_a_delete_adds_the_missing_type_and_no_environment
 test_check_says_whether_the_kubeconfig_manages_the_gateway
 test_install_refuses_a_bad_pack
 test_test_servers_change_the_registry_and_endpoint
+test_check_deleted_fails_and_names_what_is_left
 test_forget_deletes_the_key_and_kubeconfig
 echo "PASS: plugin-cloud"

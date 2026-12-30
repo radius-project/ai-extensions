@@ -203,9 +203,10 @@ download() {
 # Adds each type the pack has a recipe for that this Radius doesn't list. The
 # pack's repository keeps a type's definition at <namespace>/<type>/<type>.yaml.
 #
-# A delete needs this too. When Radius restarts, it drops the types that were
-# added to its built-in namespaces, and `rad app delete` then leaves their
-# resources in the cloud and reports success.
+# A delete needs this too, as a workaround: when Radius restarts, it drops the
+# types that were added to its built-in namespaces, and `rad app delete` then
+# leaves their resources in the cloud and reports success. Remove it from
+# deletes once the Radius that they install has radius-project/radius#14374.
 add_missing_types() {
     local type file
     while IFS= read -r type; do
@@ -257,6 +258,41 @@ deploy_pack() {
     echo "provider-pack=${name}" >>"${GITHUB_OUTPUT}"
 }
 
+# Reads the resources that Radius still has recorded for an application. It asks
+# the database, because rad lists only the types that Radius knows about.
+readonly LEFTOVERS_QUERY="
+SELECT original_id || ' in the cloud as ' || COALESCE(
+         (SELECT string_agg(output->>'id', ', ')
+          FROM jsonb_path_query(resource_data, '\$.properties.status.outputResources[*]') AS output),
+         'nothing recorded')
+FROM resources
+WHERE lower(regexp_replace(resource_data->'properties'->>'application', '^.*/', '')) = lower(:'app')
+ORDER BY original_id;"
+
+# A delete must not report success while the application's resources remain.
+check_deleted() {
+    [[ "${APPLICATION:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || fail "The application's name isn't valid."
+    local pod database rows left=""
+    pod="$(kubectl get pods -n radius-system -l app.kubernetes.io/name=database -o jsonpath='{.items[0].metadata.name}')" &&
+        [[ -n "${pod}" ]] ||
+        fail "Could not find Radius's database, so this run can't tell whether ${APPLICATION}'s resources are gone."
+    for database in applications_rp dynamic_rp; do
+        rows="$(kubectl exec -i -n radius-system "${pod}" -- psql -U radius -d "${database}" -AtX \
+            -v ON_ERROR_STOP=1 -v app="${APPLICATION}" <<<"${LEFTOVERS_QUERY}")" ||
+            fail "Could not read Radius's records, so this run can't tell whether ${APPLICATION}'s resources are gone."
+        left+="${rows:+${rows}$'\n'}"
+    done
+    if [[ -z "${left}" ]]; then
+        echo "Radius has no resource left for ${APPLICATION}."
+        return 0
+    fi
+    while IFS= read -r rows; do
+        errors+=("Not deleted: ${rows}")
+    done <<<"${left%$'\n'}"
+    printf '::error::%s\n' "${errors[@]}" >&2
+    fail "Radius deleted ${APPLICATION} but left the resources above, which can still cost money. Deploy ${APPLICATION} to this environment again and then delete it, or delete them in the cloud."
+}
+
 case "${1:-}" in
     check)
         check_settings check
@@ -275,12 +311,15 @@ case "${1:-}" in
         check_settings install
         install
         ;;
+    check-deleted)
+        check_deleted
+        ;;
     forget)
         rm -rf "${CLOUD_DIR}"
         rm -f "${RADIUS_TARGET_KUBECONFIG:?}"
         ;;
     *)
-        echo "usage: plugin-cloud.sh check | install | forget" >&2
+        echo "usage: plugin-cloud.sh check | install | check-deleted | forget" >&2
         exit 2
         ;;
 esac
