@@ -162,7 +162,10 @@ install() {
             echo "Every call to ${RADIUS_CLOUD} went to ${endpoint}, not to the real cloud."
         } >>"${GITHUB_STEP_SUMMARY:-/dev/null}"
     fi
-    # Outside the repository, where install would also write the cloud's files.
+    # Install writes the cloud's Bicep extension to the current folder.
+    if [[ ! -x "${HOME}/.rad/bin/bicep" ]]; then
+        rad bicep download
+    fi
     mkdir -p "${CLOUD_DIR}/extension"
     (cd "${CLOUD_DIR}/extension" && rad cloud install "${plugin}" "${args[@]}")
 
