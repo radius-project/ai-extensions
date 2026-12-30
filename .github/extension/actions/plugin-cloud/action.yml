@@ -1,0 +1,118 @@
+# yaml-language-server: $schema=https://www.schemastore.org/github-action.json
+---
+# Runs a cloud that a Radius plugin adds. The workflows have no code for any
+# such cloud: environment setup saves what they need on the GitHub environment,
+# and plugin-cloud.sh checks each value before it uses it.
+#
+#   check     check the settings, write the key and kubeconfig to files, and
+#             check the cluster. Runs before Radius starts, so a bad value
+#             fails before anything changes.
+#   install   run the plugin in Radius and register the key. With an
+#             environment, also create or update it in Radius and deploy the
+#             cloud's recipe pack.
+#   forget    delete the key and kubeconfig files. A self-hosted runner outlives
+#             its jobs.
+name: Radius - Plugin cloud
+description: Check a plugin cloud's settings, run its plugin in Radius, and register its credential.
+
+inputs:
+  mode:
+    description: check, install, or forget.
+    required: true
+  secrets-file:
+    description: >-
+      check only. JSON file of the environment's RADIUS_CLOUD_* secrets, written
+      by the workflow's collect step. The check deletes it.
+    required: false
+    default: ""
+  cloud:
+    description: RADIUS_CLOUD, the plugin cloud's name.
+    required: true
+  expected-cloud:
+    description: The cloud Canvas approved for this run. Empty skips the check.
+    required: false
+    default: ""
+  image:
+    description: RADIUS_CLOUD_IMAGE, the plugin's image by digest.
+    required: true
+  scope:
+    description: RADIUS_CLOUD_SCOPE, such as regions/region-1.
+    required: true
+  credential:
+    description: RADIUS_CLOUD_CREDENTIAL, the plugin's name for the way to sign in.
+    required: true
+  credential-fields:
+    description: RADIUS_CLOUD_CREDENTIAL_FIELDS, the comma-separated fields of that credential.
+    required: true
+  namespace:
+    description: KUBERNETES_NAMESPACE.
+    required: true
+  test-servers:
+    description: >-
+      RADIUS_CLOUD_TEST_SERVERS. Optional JSON object for a demo or a test, never
+      for a real cloud. `endpoint` is a URL that gets every call to the cloud, and
+      `registry` maps a local registry's name in the image, `from`, to its name on
+      the runner's network, `to`.
+    required: false
+    default: ""
+  environment:
+    description: install only. The Radius environment to create or update. Empty leaves environments alone.
+    required: false
+    default: ""
+  recipe-pack:
+    description: >-
+      RADIUS_CLOUD_RECIPE_PACK, <owner>/<repository>//<path>@<commit> on GitHub.
+      Required with environment.
+    required: false
+    default: ""
+  app-file:
+    description: install only. The app file. The recipe pack is written next to it, where its bicepconfig.json applies.
+    required: false
+    default: ""
+  build-registry:
+    description: install only. Where the pack's containerImages recipe pushes images.
+    required: false
+    default: ""
+  routes-gateway-name:
+    description: install only. The Gateway the pack's routes recipe uses.
+    required: false
+    default: ""
+  routes-gateway-namespace:
+    description: install only. The namespace of that Gateway.
+    required: false
+    default: ""
+
+outputs:
+  provider-pack:
+    description: install only. The name of the recipe pack it deployed.
+    value: ${{ steps.run.outputs.provider-pack }}
+  plain-http-registry:
+    description: The local registry the control plane must read over plain HTTP, or empty.
+    value: ${{ steps.run.outputs.plain-http-registry }}
+
+runs:
+  using: composite
+  steps:
+    - name: Plugin cloud
+      id: run
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+        SECRETS_FILE: ${{ inputs.secrets-file }}
+        RADIUS_CLOUD: ${{ inputs.cloud }}
+        EXPECTED_CLOUD: ${{ inputs.expected-cloud }}
+        RADIUS_CLOUD_IMAGE: ${{ inputs.image }}
+        RADIUS_CLOUD_SCOPE: ${{ inputs.scope }}
+        RADIUS_CLOUD_CREDENTIAL: ${{ inputs.credential }}
+        RADIUS_CLOUD_CREDENTIAL_FIELDS: ${{ inputs.credential-fields }}
+        KUBERNETES_NAMESPACE: ${{ inputs.namespace }}
+        RADIUS_CLOUD_TEST_SERVERS: ${{ inputs.test-servers }}
+        ENVIRONMENT: ${{ inputs.environment }}
+        RADIUS_CLOUD_RECIPE_PACK: ${{ inputs.recipe-pack }}
+        APP_FILE: ${{ inputs.app-file }}
+        BUILD_REGISTRY: ${{ inputs.build-registry }}
+        ROUTES_GATEWAY_NAME: ${{ inputs.routes-gateway-name }}
+        ROUTES_GATEWAY_NAMESPACE: ${{ inputs.routes-gateway-namespace }}
+        REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
+        RUNNER_KIND: ${{ runner.environment }}
+      run: bash "${GITHUB_ACTION_PATH}/plugin-cloud.sh" "$MODE"

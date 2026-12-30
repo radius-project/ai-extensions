@@ -1,0 +1,100 @@
+# yaml-language-server: $schema=https://www.schemastore.org/github-workflow.json
+---
+name: Radius - Verify Credentials
+on:
+  push:
+    branches:
+      - "radius/setup-**"
+    paths:
+      - ".github/workflows/radius-verify-credentials.yml"
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to verify'
+        required: true
+        default: '{{ENV}}'
+
+permissions:
+  id-token: write
+  contents: read
+  # Mirrors the run-rad-commands deploy workflow so the GHCR push-permission
+  # check below tests the same token capability the deploy will rely on.
+  packages: write
+
+# Every step only reads. Radius signs in to the cloud, so the key itself is first
+# used by a deploy: this checks that it was saved, and that the cluster works.
+jobs:
+  verify:
+    # The same runner the deploy uses. A repository variable, so a self-hosted runner can take the job: a JSON
+    # string or array of runner labels. A public repository never uses one,
+    # because its self-hosted runner would run anyone's pull request.
+    runs-on: ${{ fromJSON(github.event.repository.private && vars.RADIUS_RUNNER_LABELS || '"ubuntu-24.04"') }}
+    timeout-minutes: 10
+    environment: ${{ inputs.environment || '{{ENV}}' }}
+    env:
+      RADIUS_TARGET_KUBECONFIG: ${{ github.workspace }}/.radius-target-kubeconfig
+    steps:
+      # Reads the whole secrets context, which also carries the GitHub
+      # credentials, so this step runs no action, rad, or bicep. jq keeps only
+      # the cloud's key and kubeconfig, which environment setup saved. The next
+      # step reads the file and deletes it.
+      - name: Collect the cloud's key and kubeconfig
+        id: cloud-secrets
+        env:
+          RADIUS_SECRETS: ${{ toJSON(secrets) }}
+        run: |
+          set -euo pipefail
+          file="${RUNNER_TEMP}/radius-cloud-secrets.json"
+          umask 077
+          printf '%s' "$RADIUS_SECRETS" | jq -c '
+            with_entries(.key |= ascii_upcase
+              | select(.key | test("^RADIUS_CLOUD_(KUBECONFIG|FIELD_[A-Z0-9_]+)$"))
+              | select(.value | type == "string"))' >"$file"
+          echo "file=${file}" >>"$GITHUB_OUTPUT"
+
+      - name: Verify the saved key and Kubernetes cluster access
+        id: cloud
+        timeout-minutes: 3
+        uses: radius-project/ai-extensions/.github/extension/actions/plugin-cloud@{{RADIUS_REF}}
+        with:
+          mode: check
+          cloud: ${{ vars.RADIUS_CLOUD }}
+          image: ${{ vars.RADIUS_CLOUD_IMAGE }}
+          scope: ${{ vars.RADIUS_CLOUD_SCOPE }}
+          credential: ${{ vars.RADIUS_CLOUD_CREDENTIAL }}
+          credential-fields: ${{ vars.RADIUS_CLOUD_CREDENTIAL_FIELDS }}
+          namespace: ${{ vars.KUBERNETES_NAMESPACE }}
+          test-servers: ${{ vars.RADIUS_CLOUD_TEST_SERVERS }}
+          secrets-file: ${{ steps.cloud-secrets.outputs.file }}
+
+      - name: Verify GHCR package push permission
+        uses: radius-project/ai-extensions/.github/extension/actions/verify-ghcr-push@{{RADIUS_REF}}
+        with:
+          state-registry: ${{ vars.RADIUS_STATE_REGISTRY }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Summary
+        env:
+          VERIFIED_ENVIRONMENT: ${{ inputs.environment || '{{ENV}}' }}
+          CLOUD: ${{ vars.RADIUS_CLOUD }}
+        run: |
+          {
+            echo "## ✅ Settings Verified"
+            echo "Environment: $VERIFIED_ENVIRONMENT"
+            echo "Provider: $CLOUD"
+            echo "The key: saved, and first used by a deploy"
+            echo "GHCR package push: ${GHCR_PUSH_CHECK:-unknown}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Forget the cloud's key and kubeconfig
+        if: ${{ always() }}
+        uses: radius-project/ai-extensions/.github/extension/actions/plugin-cloud@{{RADIUS_REF}}
+        with:
+          mode: forget
+          cloud: ${{ vars.RADIUS_CLOUD }}
+          image: ${{ vars.RADIUS_CLOUD_IMAGE }}
+          scope: ${{ vars.RADIUS_CLOUD_SCOPE }}
+          credential: ${{ vars.RADIUS_CLOUD_CREDENTIAL }}
+          credential-fields: ${{ vars.RADIUS_CLOUD_CREDENTIAL_FIELDS }}
+          namespace: ${{ vars.KUBERNETES_NAMESPACE }}
+          test-servers: ${{ vars.RADIUS_CLOUD_TEST_SERVERS }}

@@ -35,7 +35,7 @@ on:
         type: string
         required: false
       approved_provider:
-        description: 'Provider approved for the environment'
+        description: 'Provider approved for the environment: azure, aws, gcp, or plugin- and a plugin cloud name'
         type: string
         required: false
       correlation_id:
@@ -62,7 +62,7 @@ permissions:
 
 jobs:
   reject-incomplete-approval:
-    if: ${{ (inputs.approved_deployment_id != '' || inputs.approved_run_id != '' || inputs.approved_run_attempt != '' || inputs.approved_provider != '' || inputs.approved_force_proof != '') && (inputs.approved_deployment_id == '' || inputs.approved_run_id == '' || inputs.approved_run_attempt == '' || (inputs.approved_provider != 'azure' && inputs.approved_provider != 'aws' && inputs.approved_provider != 'gcp')) }}
+    if: ${{ (inputs.approved_deployment_id != '' || inputs.approved_run_id != '' || inputs.approved_run_attempt != '' || inputs.approved_provider != '' || inputs.approved_force_proof != '') && (inputs.approved_deployment_id == '' || inputs.approved_run_id == '' || inputs.approved_run_attempt == '' || (inputs.approved_provider != 'azure' && inputs.approved_provider != 'aws' && inputs.approved_provider != 'gcp' && !startsWith(inputs.approved_provider, 'plugin-'))) }}
     runs-on: ubuntu-24.04
     permissions: {}
     steps:
@@ -86,6 +86,7 @@ jobs:
           AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
           AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
           GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          RADIUS_CLOUD: ${{ vars.RADIUS_CLOUD }}
         run: |
           if [ -n "$AZURE_CLIENT_ID" ]; then
             echo "provider=azure" >> "$GITHUB_OUTPUT"
@@ -93,8 +94,10 @@ jobs:
             echo "provider=aws" >> "$GITHUB_OUTPUT"
           elif [ -n "$GCP_WORKLOAD_IDENTITY_PROVIDER" ]; then
             echo "provider=gcp" >> "$GITHUB_OUTPUT"
+          elif [ -n "$RADIUS_CLOUD" ]; then
+            echo "provider=plugin" >> "$GITHUB_OUTPUT"
           else
-            echo "No AZURE_CLIENT_ID, AWS_ROLE_ARN, or GCP_WORKLOAD_IDENTITY_PROVIDER set on this environment." >&2
+            echo "No AZURE_CLIENT_ID, AWS_ROLE_ARN, GCP_WORKLOAD_IDENTITY_PROVIDER, or RADIUS_CLOUD set on this environment." >&2
             exit 1
           fi
 
@@ -150,6 +153,27 @@ jobs:
       approved_deployment_id: ${{ inputs.approved_deployment_id }}
       approved_run_id: ${{ inputs.approved_run_id }}
       approved_run_attempt: ${{ inputs.approved_run_attempt }}
+      approved_force_proof: ${{ inputs.approved_force_proof }}
+      # The `inputs` context keeps a dispatch boolean as a boolean, while older
+      # runners and `github.event.inputs` carry the string "true"/"false"
+      # (actions/runner#1483). delete-azure.yml/delete-aws.yml declare `force`
+      # as `type: boolean`, so accept both forms and always pass a boolean.
+      force: ${{ inputs.force == true || inputs.force == 'true' }}
+    secrets: inherit
+
+  plugin:
+    name: Plugin cloud
+    needs: detect
+    if: ${{ !cancelled() && ((needs.detect.result == 'success' && needs.detect.outputs.provider == 'plugin') || (needs.detect.result == 'skipped' && inputs.approved_deployment_id != '' && inputs.approved_run_id != '' && inputs.approved_run_attempt != '' && startsWith(inputs.approved_provider, 'plugin-'))) }}
+    uses: ./.github/workflows/delete-plugin.yml
+    with:
+      environment: ${{ inputs.environment || '{{ENV}}' }}
+      resource_type: application
+      name: ${{ inputs.application }}
+      approved_deployment_id: ${{ inputs.approved_deployment_id }}
+      approved_run_id: ${{ inputs.approved_run_id }}
+      approved_run_attempt: ${{ inputs.approved_run_attempt }}
+      approved_provider: ${{ inputs.approved_provider }}
       approved_force_proof: ${{ inputs.approved_force_proof }}
       # The `inputs` context keeps a dispatch boolean as a boolean, while older
       # runners and `github.event.inputs` carry the string "true"/"false"
