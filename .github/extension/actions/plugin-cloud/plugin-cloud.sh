@@ -68,7 +68,7 @@ check_settings() {
     need RADIUS_CLOUD_CREDENTIAL "${RADIUS_CLOUD_CREDENTIAL:-}" '^[A-Za-z][A-Za-z0-9_-]{0,62}$' "a kind of credential, such as apiKey"
     need RADIUS_CLOUD_CREDENTIAL_FIELDS "${RADIUS_CLOUD_CREDENTIAL_FIELDS:-}" \
         '^[A-Za-z][A-Za-z0-9_-]{0,62}(,[A-Za-z][A-Za-z0-9_-]{0,62}){0,15}$' "a comma-separated list of the credential's fields"
-    if [[ -n "${ENVIRONMENT:-}" ]]; then
+    if [[ "$1" == install ]]; then
         need RADIUS_CLOUD_RECIPE_PACK "${RADIUS_CLOUD_RECIPE_PACK:-}" "${PACK_PATTERN}" \
             "a file on GitHub at one commit: <owner>/<repository>//<path>.bicep@<commit>"
     fi
@@ -124,6 +124,11 @@ write_credential() {
     stop_on_errors
 }
 
+can_i() {
+    kubectl --kubeconfig "${RADIUS_TARGET_KUBECONFIG}" --request-timeout=20s auth can-i "$1" "$2" \
+        --namespace "$3" 2>/dev/null || true
+}
+
 # Refuses a kubeconfig that would run a command here, or that works only on the
 # machine it came from. Radius's own pods read it too.
 check_cluster() {
@@ -142,8 +147,7 @@ check_cluster() {
         [[ "${server}" =~ ^https://(127\.|localhost|0\.0\.0\.0|\[::1\]|host\.docker\.internal) ]]; then
         fail "RADIUS_CLOUD_KUBECONFIG must name a cluster address that the workflow's runner can reach."
     fi
-    if [[ "$(kubectl --kubeconfig "${RADIUS_TARGET_KUBECONFIG}" --request-timeout=20s auth can-i create deployments.apps \
-        --namespace "${KUBERNETES_NAMESPACE}" 2>/dev/null)" != yes ]]; then
+    if [[ "$(can_i create deployments.apps "${KUBERNETES_NAMESPACE}")" != yes ]]; then
         fail "The kubeconfig can't create deployments in the namespace ${KUBERNETES_NAMESPACE}, or the runner can't reach the cluster."
     fi
 }
@@ -175,6 +179,11 @@ install() {
     rad credential register cloud "${RADIUS_CLOUD}" --kind "${RADIUS_CLOUD_CREDENTIAL}" "${flags[@]}"
     rm -rf "${CLOUD_DIR}/fields"
 
+    [[ "${RADIUS_CLOUD_RECIPE_PACK}" =~ ${PACK_PATTERN} ]]
+    PACK_BASE="https://raw.githubusercontent.com/${BASH_REMATCH[1]}/${BASH_REMATCH[4]}"
+    download "${PACK_BASE}/${BASH_REMATCH[2]}" "${CLOUD_DIR}/pack.bicep"
+    add_missing_types
+
     [[ -n "${ENVIRONMENT:-}" ]] || return 0
     # A restored environment is updated.
     if rad env show "${ENVIRONMENT}" >/dev/null 2>&1; then
@@ -191,16 +200,30 @@ download() {
         fail "Could not download $1."
 }
 
-# Deploys the cloud's recipe pack, and first registers any resource type it has
-# a recipe for that this Radius doesn't have. The pack's repository keeps each
-# type's definition at <namespace>/<type>/<type>.yaml.
+# Adds each type the pack has a recipe for that this Radius doesn't list. The
+# pack's repository keeps a type's definition at <namespace>/<type>/<type>.yaml.
+#
+# A delete needs this too. When Radius restarts, it drops the types that were
+# added to its built-in namespaces, and `rad app delete` then leaves their
+# resources in the cloud and reports success.
+add_missing_types() {
+    local type file
+    while IFS= read -r type; do
+        rad resource-type show "${type}" >/dev/null 2>&1 && continue
+        [[ "${type}" =~ ^Radius\.([A-Za-z]+)/([A-Za-z]+)$ ]]
+        file="${CLOUD_DIR}/${BASH_REMATCH[2]}.yaml"
+        echo "This Radius doesn't list ${type}. Adding it from the recipe pack's repository."
+        download "${PACK_BASE}/${BASH_REMATCH[1]}/${BASH_REMATCH[2]}/${BASH_REMATCH[2]}.yaml" "${file}"
+        rad resource-type create "${BASH_REMATCH[2]}" --from-file "${file}"
+    done < <(grep -oE "'Radius\.[A-Za-z]+/[A-Za-z]+'[[:space:]]*:" "${CLOUD_DIR}/pack.bicep" | cut -d"'" -f2 | sort -u)
+}
+
 deploy_pack() {
-    local base pack template type file from name
+    local pack template from name
     local parameters=()
-    [[ "${RADIUS_CLOUD_RECIPE_PACK}" =~ ${PACK_PATTERN} ]]
-    base="https://raw.githubusercontent.com/${BASH_REMATCH[1]}/${BASH_REMATCH[4]}"
+    # Next to the app file, where its bicepconfig.json applies.
     pack="$(dirname "${APP_FILE:?}")/radius-recipe-pack.bicep"
-    download "${base}/${BASH_REMATCH[2]}" "${pack}"
+    cp "${CLOUD_DIR}/pack.bicep" "${pack}"
 
     # shellcheck source=/dev/null
     source "${RADIUS_CONTRIB_CATALOG_HELPER:?}"
@@ -215,15 +238,6 @@ deploy_pack() {
 
     template="${CLOUD_DIR}/pack.json"
     "${HOME}/.rad/bin/bicep" build "${pack}" --outfile "${template}"
-    while IFS= read -r type; do
-        [[ "${type}" =~ ^Radius\.([A-Za-z]+)/([A-Za-z]+)$ ]] ||
-            fail "The recipe pack has a recipe for ${type}, which isn't a Radius type."
-        rad resource-type show "${type}" >/dev/null 2>&1 && continue
-        file="${CLOUD_DIR}/${BASH_REMATCH[2]}.yaml"
-        echo "This Radius doesn't have ${type}. Adding it from the recipe pack's repository."
-        download "${base}/${BASH_REMATCH[1]}/${BASH_REMATCH[2]}/${BASH_REMATCH[2]}.yaml" "${file}"
-        rad resource-type create "${BASH_REMATCH[2]}" --from-file "${file}"
-    done < <(jq -r '[.resources[].properties | (.properties // .).recipes // {} | keys[]] | unique[]' "${template}")
 
     # Only the parameters the pack declares.
     add_parameter() {
@@ -245,16 +259,20 @@ deploy_pack() {
 
 case "${1:-}" in
     check)
-        check_settings
+        check_settings check
         write_credential
         check_cluster
         if [[ "$(image)" != "${RADIUS_CLOUD_IMAGE}" ]]; then
             echo "plain-http-registry=$(test_server .registry.to)" >>"${GITHUB_OUTPUT}"
         fi
+        if [[ "$(can_i create gateways.gateway.networking.k8s.io "${ROUTES_GATEWAY_NAMESPACE:-radius-system}")" == yes &&
+            "$(can_i list secrets "${ROUTES_GATEWAY_NAMESPACE:-radius-system}")" == yes ]]; then
+            echo "manages-gateway=true" >>"${GITHUB_OUTPUT}"
+        fi
         echo "The ${RADIUS_CLOUD} settings are valid, and the cluster is reachable."
         ;;
     install)
-        check_settings
+        check_settings install
         install
         ;;
     forget)

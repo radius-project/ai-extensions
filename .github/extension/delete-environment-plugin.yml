@@ -173,6 +173,7 @@ jobs:
           credential-fields: ${{ vars.RADIUS_CLOUD_CREDENTIAL_FIELDS }}
           namespace: ${{ vars.KUBERNETES_NAMESPACE }}
           test-servers: ${{ vars.RADIUS_CLOUD_TEST_SERVERS }}
+          recipe-pack: ${{ vars.RADIUS_CLOUD_RECIPE_PACK }}
 
       # ai-extensions-owned safety guard (issue #303), split into two steps so a
       # listing failure cannot be mistaken for "no applications". This "List

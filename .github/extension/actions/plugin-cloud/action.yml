@@ -7,9 +7,9 @@
 #   check     check the settings, write the key and kubeconfig to files, and
 #             check the cluster. Runs before Radius starts, so a bad value
 #             fails before anything changes.
-#   install   run the plugin in Radius and register the key. With an
-#             environment, also create or update it in Radius and deploy the
-#             cloud's recipe pack.
+#   install   run the plugin in Radius, register the key, and add the resource
+#             types the cloud's recipe pack needs. With an environment, also
+#             create or update it in Radius and deploy the pack.
 #   forget    delete the key and kubeconfig files. A self-hosted runner outlives
 #             its jobs.
 name: Radius - Plugin cloud
@@ -61,8 +61,8 @@ inputs:
     default: ""
   recipe-pack:
     description: >-
-      RADIUS_CLOUD_RECIPE_PACK, <owner>/<repository>//<path>@<commit> on GitHub.
-      Required with environment.
+      install only. RADIUS_CLOUD_RECIPE_PACK,
+      <owner>/<repository>//<path>@<commit> on GitHub.
     required: false
     default: ""
   app-file:
@@ -83,6 +83,12 @@ inputs:
     default: ""
 
 outputs:
+  manages-gateway:
+    description: >-
+      check only. "true" when the kubeconfig can manage the shared routes Gateway.
+      One that is limited to the environment's namespace can't have created it,
+      so a delete has none to clean up.
+    value: ${{ steps.run.outputs.manages-gateway }}
   provider-pack:
     description: install only. The name of the recipe pack it deployed.
     value: ${{ steps.run.outputs.provider-pack }}

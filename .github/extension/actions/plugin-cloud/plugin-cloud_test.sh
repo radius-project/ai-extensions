@@ -23,7 +23,8 @@ cat >"${TEMP_DIR}/bin/kubectl" <<'STUB'
 #!/bin/bash
 case "$*" in
     *"config view"*) cat "${KUBECONFIG_JSON}" ;;
-    *"auth can-i"*) echo "${CAN_DEPLOY:-yes}" ;;
+    *"can-i create deployments.apps"*) echo "${CAN_DEPLOY:-yes}" ;;
+    *"can-i"*) echo "${CAN_MANAGE_GATEWAY:-no}" ;;
     *) exit 1 ;;
 esac
 STUB
@@ -52,7 +53,7 @@ while (($#)); do
     shift
 done
 printf '%s\n' "${url}" >>"${CURL_LOG}"
-printf "source: 'localhost:5012/recipes/queues:test'\n" >"${out}"
+printf "'Radius.Messaging/queues': {\n  source: 'localhost:5012/recipes/queues:test'\n}\n'Radius.Storage/objectStorage' : {}\n" >"${out}"
 STUB
 cat >"${TEMP_DIR}/home/.rad/bin/bicep" <<'STUB'
 #!/bin/bash
@@ -210,11 +211,25 @@ test_install_updates_a_restored_environment() {
     grep -qx "env update demo --cloud-scope fabrikam=projects/demo/regions/region-1" "${TEMP_DIR}/rad.log" || fail "not updated"
 }
 
-test_install_without_an_environment_only_runs_the_plugin() {
+# Radius drops a type added to a built-in namespace when it restarts, and then
+# leaves that type's resources behind when it deletes an app.
+test_install_for_a_delete_adds_the_missing_type_and_no_environment() {
     reset
     run check >/dev/null
-    run install >/dev/null
-    [[ "$(wc -l <"${TEMP_DIR}/rad.log")" -eq 2 ]] || fail "ran more than install and register: $(cat "${TEMP_DIR}/rad.log")"
+    run install "RADIUS_CLOUD_RECIPE_PACK=fabrikam/recipes//packs/fabrikam.bicep@${COMMIT}" >/dev/null
+    grep -q "^resource-type create queues " "${TEMP_DIR}/rad.log" || fail "the missing type wasn't added"
+    grep -q "^resource-type create objectStorage " "${TEMP_DIR}/rad.log" && fail "replaced a type Radius has"
+    grep -qE "^(env|deploy) " "${TEMP_DIR}/rad.log" && fail "changed an environment: $(cat "${TEMP_DIR}/rad.log")"
+    return 0
+}
+
+test_check_says_whether_the_kubeconfig_manages_the_gateway() {
+    reset
+    run check >/dev/null
+    [[ ! -e "${TEMP_DIR}/run/output" ]] || fail "a namespace's kubeconfig can't manage the Gateway"
+    reset
+    run check CAN_MANAGE_GATEWAY=yes >/dev/null
+    grep -qx "manages-gateway=true" "${TEMP_DIR}/run/output" || fail "an admin's kubeconfig can"
 }
 
 test_install_refuses_a_bad_pack() {
@@ -254,7 +269,8 @@ test_check_names_the_missing_secret
 test_check_refuses_an_unusable_kubeconfig
 test_install_runs_the_plugin_and_deploys_the_pack
 test_install_updates_a_restored_environment
-test_install_without_an_environment_only_runs_the_plugin
+test_install_for_a_delete_adds_the_missing_type_and_no_environment
+test_check_says_whether_the_kubeconfig_manages_the_gateway
 test_install_refuses_a_bad_pack
 test_test_servers_change_the_registry_and_endpoint
 test_forget_deletes_the_key_and_kubeconfig

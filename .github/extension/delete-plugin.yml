@@ -190,6 +190,7 @@ jobs:
           credential-fields: ${{ vars.RADIUS_CLOUD_CREDENTIAL_FIELDS }}
           namespace: ${{ vars.KUBERNETES_NAMESPACE }}
           test-servers: ${{ vars.RADIUS_CLOUD_TEST_SERVERS }}
+          recipe-pack: ${{ vars.RADIUS_CLOUD_RECIPE_PACK }}
 
       # The delete and Gateway cleanup stop 20 minutes inside the job's 75, so
       # a slow delete fails its step and Teardown still runs.
@@ -210,7 +211,7 @@ jobs:
           github-token: ${{ github.token }}
 
       - name: Clean up unused routes Gateway infrastructure
-        if: ${{ inputs.resource_type == 'application' }}
+        if: ${{ inputs.resource_type == 'application' && steps.cloud.outputs.manages-gateway == 'true' }}
         timeout-minutes: 10
         uses: radius-project/ai-extensions/.github/extension/actions/manage-routes-gateway@{{RADIUS_REF}}
         with:
