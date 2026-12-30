@@ -430,16 +430,21 @@ function parseIntent(json: string): DeleteSendIntent {
     workflowDigests = {};
     for (const [file, digest] of Object.entries(raw)) {
       if (
-        !/^(delete-application|delete-azure|delete-aws)\.yml$/u.test(file) ||
+        !/^delete-(application|azure|aws|gcp|plugin)\.yml$/u.test(file) ||
         typeof digest !== "string" ||
         !/^[a-f0-9]{64}$/u.test(digest)
       )
         throw new Error("The recorded delete workflow digests are invalid.");
       workflowDigests[file] = digest;
     }
+    // Every cloud that a plugin adds shares one workflow.
+    const workflow =
+      ["azure", "aws", "gcp"].includes(value.provider) ?
+        value.provider
+      : "plugin";
     if (
       !workflowDigests["delete-application.yml"] ||
-      !workflowDigests[`delete-${value.provider}.yml`]
+      !workflowDigests[`delete-${workflow}.yml`]
     )
       throw new Error("The recorded delete workflow chain is incomplete.");
   }

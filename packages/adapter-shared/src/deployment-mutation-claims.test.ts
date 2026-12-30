@@ -1165,6 +1165,34 @@ it.each([
   }
 );
 
+it("records the shared workflow for a plugin's cloud, and refuses a chain without it", () => {
+  const { first, second } = fixture();
+  const digest = "a".repeat(64);
+  const prepared = first.prepareDelete(target);
+  if (!prepared) throw new Error("Missing claim");
+  try {
+    const record = (workflow: string) =>
+      prepared.recordSend({
+        ...intent,
+        provider: "fabrikam",
+        workflowDigests: {
+          "delete-application.yml": digest,
+          "delete-gcp.yml": digest,
+          [workflow]: digest
+        }
+      });
+    expect(() => record("delete-azure.yml")).toThrow("chain is incomplete");
+    expect(() => record("delete-fabrikam.yml")).toThrow("digests are invalid");
+    record("delete-plugin.yml");
+  } finally {
+    prepared.close();
+  }
+  expect(second.pendingDelete(target)?.intent).toMatchObject({
+    provider: "fabrikam",
+    workflowDigests: { "delete-plugin.yml": digest }
+  });
+});
+
 it("blocks mutations rather than clearing corrupted durable evidence", () => {
   const { directory, first, second } = fixture();
   const prepared = first.prepareDelete(target);
