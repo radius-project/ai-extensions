@@ -1,6 +1,8 @@
 import {
   ABANDONED_DEPLOYMENT_DESCRIPTION,
   classifyDeploymentWorkflow,
+  PLUGIN_CLOUD_VARIABLE,
+  pluginCloudOf,
   preflightAttemptsToInspect,
   runStoppedBeforeChanges,
   selectDeploymentRecord,
@@ -130,16 +132,26 @@ async function readEnvironmentDeployment(
     throw new Error("Deployment lookup requires a positive concurrency limit.");
   let provider = "";
   try {
+    const variables = `/repos/${repo}/environments/${encodeURIComponent(
+      environment
+    )}/variables`;
     const varsRaw = await dependencies.ghOrThrow([
       "api",
-      `/repos/${repo}/environments/${encodeURIComponent(
-        environment
-      )}/variables?per_page=100`,
+      `${variables}?per_page=100`,
       "--jq",
       ".variables[].name"
     ]);
     if (/AZURE_/.test(varsRaw)) provider = "azure";
     else if (/AWS_/.test(varsRaw)) provider = "aws";
+    else if (varsRaw.split(/\r?\n/).includes(PLUGIN_CLOUD_VARIABLE)) {
+      const name = await dependencies.ghOrThrow([
+        "api",
+        `${variables}/${PLUGIN_CLOUD_VARIABLE}`,
+        "--jq",
+        ".value"
+      ]);
+      provider = pluginCloudOf({ [PLUGIN_CLOUD_VARIABLE]: name.trim() });
+    }
   } catch {
     provider = "";
   }

@@ -221,6 +221,7 @@ function resolver(
   records: Record<string, RecordFixture>,
   options: {
     variables?: string | Error;
+    pluginCloud?: string;
     maxParallelRecords?: number;
     application?: string;
     identity?: DeploymentApplicationIdentity;
@@ -230,6 +231,8 @@ function resolver(
 ) {
   const ghOrThrow = vi.fn((args: string[]) => {
     const path = args[1] ?? "";
+    if (path.endsWith("/variables/RADIUS_CLOUD"))
+      return Promise.resolve(`${options.pluginCloud ?? ""}\n`);
     if (path.includes("/variables?")) {
       return options.variables instanceof Error ?
           Promise.reject(options.variables)
@@ -1477,6 +1480,32 @@ describe("resolveEnvironmentDeployment", () => {
       status: "success"
     });
   });
+
+  it.each([
+    ["RADIUS_MANAGED\nRADIUS_CLOUD\nRADIUS_CLOUD_IMAGE", "fabrikam"],
+    // Its settings alone don't name a cloud, and a reserved name isn't one.
+    ["RADIUS_MANAGED\nRADIUS_CLOUD_IMAGE", ""],
+    ["RADIUS_CLOUD", "system", ""]
+  ])(
+    "names a deployment's plugin cloud from %j",
+    async (variables, pluginCloud, provider = pluginCloud) => {
+      const harness = resolver(
+        ["20"],
+        {
+          "20": {
+            state: "success",
+            logUrl: "https://github.com/octo/app/actions/runs/200",
+            runPath: `.github/workflows/${DEPLOY_WORKFLOW}`,
+            runStatus: "completed",
+            runConclusion: "success"
+          }
+        },
+        { variables, pluginCloud }
+      );
+
+      await expect(harness.resolve()).resolves.toMatchObject({ provider });
+    }
+  );
 
   it("returns null for an environment with no deployment records", async () => {
     const harness = resolver([], {}, { variables: "AWS_ROLE_ARN" });
