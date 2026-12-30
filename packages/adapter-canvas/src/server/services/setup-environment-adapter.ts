@@ -326,7 +326,8 @@ export function createSetupEnvironmentPorts(input: {
         errorMessage: (error) => d.errorMessage(error),
         login: executor.login,
         credentialSource: executor.credentialSource,
-        verifyWorkflowFile: d.verifyWorkflowFile
+        verifyWorkflowFile: d.verifyWorkflowFile,
+        provider: input.provider
       }),
     now: () => d.now(),
     sleep: (milliseconds) => d.sleep(milliseconds)

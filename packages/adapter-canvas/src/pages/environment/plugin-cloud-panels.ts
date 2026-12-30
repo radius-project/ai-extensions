@@ -7,17 +7,19 @@ import { KUBERNETES_NAMESPACE_PATTERN } from "@radius-project/core/platforms";
 import type { PluginCloud, PluginCloudField } from "@radius-project/core";
 import { escapeHtml } from "../../shared.js";
 
+// Every value that signs in is hidden while it's typed, even one the plugin
+// doesn't call secret, such as an access key's ID.
 function fieldMarkup(
   id: string,
   field: PluginCloudField,
-  attribute: string
+  attribute: "data-plugin-cloud-scope" | "data-plugin-cloud-field"
 ): string {
   const label = `<label for="${id}">${escapeHtml(field.label)}</label>`;
   const attributes = `id="${id}" ${attribute}="${field.name}" autocomplete="off"`;
   const control =
     field.jsonDocument ?
       secretTextarea(attributes)
-    : `<input ${attributes} type="${field.secret ? "password" : "text"}" />`;
+    : `<input ${attributes} type="${attribute === "data-plugin-cloud-field" ? "password" : "text"}" />`;
   return `<div class="rad-field">${label}${control}</div>`;
 }
 

@@ -160,8 +160,7 @@ describe("credentialFormMarkup", () => {
             {
               name: "projects",
               label: hostile,
-              jsonDocument: false,
-              secret: false
+              jsonDocument: false
             }
           ],
           signIns: [
@@ -173,8 +172,7 @@ describe("credentialFormMarkup", () => {
                 {
                   name: "key",
                   label: hostile,
-                  jsonDocument: false,
-                  secret: true
+                  jsonDocument: false
                 }
               ]
             }

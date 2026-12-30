@@ -24,7 +24,7 @@ describe("pluginEnvironmentPanelMarkup", () => {
     expect(unlabelledTextInputIds(html)).toEqual([]);
   });
 
-  it("shows a field that isn't secret, and hides a whole JSON key", () => {
+  it("hides every value that signs in, and a whole JSON key", () => {
     const html = pluginEnvironmentPanelMarkup({
       ...cloud,
       signIns: [
@@ -33,13 +33,13 @@ describe("pluginEnvironmentPanelMarkup", () => {
           label: "Service account",
           description: "",
           fields: [
-            { name: "user", label: "User", jsonDocument: false, secret: false },
-            { name: "key", label: "Key", jsonDocument: true, secret: true }
+            { name: "user", label: "User", jsonDocument: false },
+            { name: "key", label: "Key", jsonDocument: true }
           ]
         }
       ]
     });
-    expect(html).toMatch(/data-plugin-cloud-field="user"[^>]*type="text"/);
+    expect(html).toMatch(/data-plugin-cloud-field="user"[^>]*type="password"/);
     expect(html).toMatch(
       /<textarea [^>]*data-plugin-cloud-field="key"[^>]*-webkit-text-security:disc;/
     );
@@ -55,9 +55,7 @@ describe("pluginEnvironmentPanelMarkup", () => {
           kind: "apiKey",
           label: hostile,
           description: hostile,
-          fields: [
-            { name: "key", label: hostile, jsonDocument: false, secret: true }
-          ]
+          fields: [{ name: "key", label: hostile, jsonDocument: false }]
         }
       ]
     });

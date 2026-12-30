@@ -13,8 +13,6 @@ export interface PluginCloudField {
   label: string;
   /** The value is a JSON document, such as a service account key. */
   jsonDocument: boolean;
-  /** The value must never be shown, logged, or written to a file. */
-  secret: boolean;
 }
 
 /** One way to sign in to the cloud. */
@@ -125,8 +123,6 @@ function parseSignIn(value: unknown): PluginCloudSignIn | string {
   const documentField =
     value.auth === "jwtBearer" ? text(jwt.keyField) || "key" : "";
   const labels = isRecord(value.labels) ? value.labels : {};
-  // A plugin that doesn't say which fields are secret gets all of them hidden.
-  const secret = Array.isArray(value.secret) ? value.secret : names;
   return {
     kind,
     label: text(value.label) || label(kind),
@@ -134,8 +130,7 @@ function parseSignIn(value: unknown): PluginCloudSignIn | string {
     fields: names.map((name) => ({
       name,
       label: text(labels[name]) || label(name),
-      jsonDocument: name === documentField,
-      secret: secret.includes(name)
+      jsonDocument: name === documentField
     }))
   };
 }
@@ -191,8 +186,7 @@ export function parsePluginCloud(value: unknown): PluginCloudResult {
       scope: scope.map((segment) => ({
         name: segment,
         label: label(segment.replace(/s$/, "")),
-        jsonDocument: false,
-        secret: false
+        jsonDocument: false
       })),
       signIns,
       recipePack

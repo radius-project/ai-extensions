@@ -83,4 +83,26 @@ describe("Canvas setup failure presentation", () => {
       "⏭️ Skipping credential verification until the pull request is merged — the workflows are not on the default branch yet."
     ]);
   });
+
+  it.each([
+    ["azure", "Dispatching verify-credentials workflow..."],
+    [
+      "fabrikam",
+      "Checking the settings and the cluster. The first deploy checks the key."
+    ]
+  ])("says what setup checks on %s", (provider, message) => {
+    const steps: string[] = [];
+    reportSetupEnvironment(
+      { kind: "verification-dispatching" },
+      {
+        pushStep: (step) => steps.push(step),
+        errorMessage: String,
+        login: "octocat",
+        credentialSource: "keyring",
+        verifyWorkflowFile: "verify.yml",
+        provider
+      }
+    );
+    expect(steps).toEqual([message]);
+  });
 });

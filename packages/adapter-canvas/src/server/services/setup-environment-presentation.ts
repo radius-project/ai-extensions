@@ -1,3 +1,4 @@
+import { isPluginCloudName } from "@radius-project/core";
 import type {
   SetupEnvironmentEvent,
   SetupEnvironmentFailure,
@@ -37,6 +38,7 @@ export function reportSetupEnvironment(
     login: string;
     credentialSource: "injected" | "keyring";
     verifyWorkflowFile: string;
+    provider: string;
   }
 ): void {
   switch (event.kind) {
@@ -128,7 +130,11 @@ export function reportSetupEnvironment(
         })}`
       );
     case "verification-dispatching":
-      return ports.pushStep("Dispatching verify-credentials workflow...");
+      return ports.pushStep(
+        isPluginCloudName(ports.provider) ?
+          "Checking the settings and the cluster. The first deploy checks the key."
+        : "Dispatching verify-credentials workflow..."
+      );
     case "verification-dispatched":
       return ports.pushStep("✅ Credential verification dispatched.");
     case "verification-dispatch-failed":

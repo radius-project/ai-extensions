@@ -45,14 +45,12 @@ describe("parsePluginCloud", () => {
           {
             name: "projects",
             label: "Project",
-            jsonDocument: false,
-            secret: false
+            jsonDocument: false
           },
           {
             name: "regions",
             label: "Region",
-            jsonDocument: false,
-            secret: false
+            jsonDocument: false
           }
         ],
         signIns: [
@@ -60,9 +58,7 @@ describe("parsePluginCloud", () => {
             kind: "apiKey",
             label: "API key",
             description: "An API key.",
-            fields: [
-              { name: "key", label: "Key", jsonDocument: false, secret: true }
-            ]
+            fields: [{ name: "key", label: "Key", jsonDocument: false }]
           }
         ],
         recipePack: {
@@ -120,35 +116,23 @@ describe("parsePluginCloud", () => {
   });
 
   // What `rad cloud install` writes for a credential with several fields.
-  it("takes the plugin's labels and secret fields, and hides every field without them", () => {
-    const fields = ["access_key", "secret_key", "userId"];
-    const parse = (extra: Record<string, unknown>) => {
-      const result = parsePluginCloud({
-        ...FABRIKAM,
-        credentials: [{ kind: "apiKey", fields, ...extra }]
-      });
-      if (!result.ok) throw new Error(result.error);
-      return result.cloud.signIns[0].fields.map((field) => [
-        field.label,
-        field.secret
-      ]);
-    };
-    expect(
-      parse({
-        labels: { access_key: "Access key ID", secret_key: 7 },
-        secret: ["secret_key"]
-      })
-    ).toEqual([
-      ["Access key ID", false],
-      ["Secret key", true],
-      ["User ID", false]
+  it("takes the plugin's labels, and makes one from the name without them", () => {
+    const result = parsePluginCloud({
+      ...FABRIKAM,
+      credentials: [
+        {
+          kind: "apiKey",
+          fields: ["access_key", "secret_key", "userId"],
+          labels: { access_key: "Access key ID", secret_key: 7 }
+        }
+      ]
+    });
+    if (!result.ok) throw new Error(result.error);
+    expect(result.cloud.signIns[0].fields.map((field) => field.label)).toEqual([
+      "Access key ID",
+      "Secret key",
+      "User ID"
     ]);
-    for (const secret of [undefined, "secret_key"])
-      expect(parse({ secret })).toEqual([
-        ["Access key", true],
-        ["Secret key", true],
-        ["User ID", true]
-      ]);
   });
 
   it.each([
