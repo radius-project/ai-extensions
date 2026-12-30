@@ -1,0 +1,24 @@
+// The description of a made-up cloud with an API key. `rad cloud init` wrote the
+// settings from an OpenAPI spec, on the plugin prototype's branch.
+export function fabrikamDescription(name = "fabrikam"): string {
+  return `image: ghcr.io/fabrikam/plugin-${name}@sha256:9715c1064d8f324e565133806bc43a57baddab1e51604d186ddb671c4db66f23
+name: ${name}
+displayName: Fabrikam
+namespace: Fabrikam
+scope:
+- projects
+- regions
+consoleURL: https://console.fabrikam.example/projects/{project}?region={region}
+credentials:
+- kind: apiKey
+  auth: apiKey
+  apiKey:
+    header: X-Fabrikam-Key
+  description: An API key, which Radius sends in the X-Fabrikam-Key header.
+  fields:
+  - key
+types:
+- Fabrikam.Storage/Bucket
+- Fabrikam.Queue/Topic
+`;
+}

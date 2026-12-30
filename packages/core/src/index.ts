@@ -12,6 +12,14 @@
 
 export { redactCredentials } from "./credential-redaction.js";
 export {
+  parsePluginCloud,
+  PLUGIN_CLOUDS_DIR,
+  type PluginCloud,
+  type PluginCloudField,
+  type PluginCloudResult,
+  type PluginCloudSignIn
+} from "./platforms/plugin-cloud.js";
+export {
   classifyProvider,
   parseGitHubEnvironmentVariables,
   type ClassifiedProvider

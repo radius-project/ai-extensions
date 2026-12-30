@@ -212,6 +212,8 @@ export interface CanvasState {
   awsEnabled?: boolean;
   // The GCP switch; off, the canvas offers no GCP provider.
   gcpEnabled?: boolean;
+  // The clouds the repository's Radius plugins add.
+  pluginClouds?: import("./plugin-clouds.js").PluginClouds;
   deployResult?: CanvasDeployResult;
   deployingRepo?: string;
   deployingBranch?: string;

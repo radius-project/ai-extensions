@@ -3,6 +3,9 @@
 // (RF-09), the unknown-page fallback, active graph view synchronisation, and the
 // in-progress deployment redirect.
 //
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { createEnvironmentExecutionOwner } from "../../../src/runtime/environment-execution-owner.js";
@@ -17,6 +20,7 @@ import type { CanvasServerEntry } from "../../../src/server/types.js";
 import type { CanvasState } from "../../../src/shared.js";
 import { browserEntryMarker } from "../../../src/browser/scripts.js";
 import { pageStateCases } from "../../support/pages/page-state-cases.js";
+import { fabrikamDescription } from "../../support/pages/plugin-cloud.js";
 import { ENVIRONMENT_PAGE_STATE_ID } from "../../../src/pages/browser-state-ids.js";
 import { readBrowserPageState } from "../../support/pages/browser-state.js";
 import {
@@ -259,6 +263,36 @@ describe("canvas pages over real loopback HTTP", () => {
       expect(
         response.body.split(`\n${browserEntryMarker(entry)}\n`)
       ).toHaveLength(2);
+    }
+  });
+
+  it("offers the clouds that plugins describe in the open workspace", async () => {
+    const workspacePath = await fs.mkdtemp(
+      path.join(os.tmpdir(), "plugin-cloud-page-")
+    );
+    try {
+      const clouds = path.join(workspacePath, ".radius/clouds");
+      await fs.mkdir(clouds, { recursive: true });
+      await fs.writeFile(
+        path.join(clouds, "fabrikam.yaml"),
+        fabrikamDescription()
+      );
+      await fs.writeFile(path.join(clouds, "broken.yaml"), "- not a cloud\n");
+      resetState({ contextRepo: "octo/app", workspacePath });
+
+      for (const page of ["environment", "credentials"]) {
+        const { body } = await get(`/?page=${page}`);
+        expect(body).toContain('<option value="fabrikam">Fabrikam</option>');
+        expect(body).toContain('id="plugin-fabrikam-apiKey-key"');
+        expect(body).toContain(".radius/clouds/broken.yaml can&#39;t be used");
+        expectSafeInlineScripts(body);
+      }
+
+      // Removing the plugin's file removes the cloud on the next page load.
+      await fs.rm(clouds, { recursive: true });
+      expect((await get("/?page=environment")).body).not.toContain("fabrikam");
+    } finally {
+      await fs.rm(workspacePath, { recursive: true, force: true });
     }
   });
 

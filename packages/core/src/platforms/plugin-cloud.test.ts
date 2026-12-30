@@ -1,0 +1,134 @@
+import { describe, expect, it } from "vitest";
+import { parsePluginCloud } from "./plugin-cloud.js";
+
+const IMAGE = `ghcr.io/fabrikam/plugin-fabrikam@sha256:${"a".repeat(64)}`;
+
+// What the plugin of a cloud with an API key describes.
+const FABRIKAM = {
+  image: IMAGE,
+  name: "fabrikam",
+  displayName: "Fabrikam",
+  namespace: "Fabrikam",
+  scope: ["projects", "regions"],
+  credentials: [
+    {
+      kind: "apiKey",
+      auth: "apiKey",
+      apiKey: { header: "X-Fabrikam-Key" },
+      description: "An API key.",
+      fields: ["key"]
+    }
+  ],
+  types: ["Fabrikam.Storage/Bucket"]
+};
+
+describe("parsePluginCloud", () => {
+  it("turns the scope and the sign-in fields into form fields", () => {
+    expect(parsePluginCloud(FABRIKAM)).toEqual({
+      ok: true,
+      cloud: {
+        name: "fabrikam",
+        displayName: "Fabrikam",
+        image: IMAGE,
+        scope: [
+          { name: "projects", label: "Project", jsonDocument: false },
+          { name: "regions", label: "Region", jsonDocument: false }
+        ],
+        signIns: [
+          {
+            kind: "apiKey",
+            label: "Api key",
+            description: "An API key.",
+            fields: [{ name: "key", label: "Key", jsonDocument: false }]
+          }
+        ]
+      }
+    });
+  });
+
+  // The credentials of the GCP plugin's cloud.yaml, and one that names its key
+  // field.
+  it("knows which field holds a service account key's JSON", () => {
+    const result = parsePluginCloud({
+      ...FABRIKAM,
+      displayName: "",
+      credentials: [
+        { kind: "serviceAccountKey", auth: "jwtBearer", fields: ["key"] },
+        { kind: "accessToken", auth: "staticToken", fields: ["token"] },
+        {
+          kind: "keyFile",
+          auth: "jwtBearer",
+          jwtBearer: { keyField: "secretFile" },
+          fields: ["user", "secretFile"]
+        }
+      ]
+    });
+    expect(result).toMatchObject({
+      ok: true,
+      cloud: {
+        displayName: "FABRIKAM",
+        signIns: [
+          { label: "Service account key", fields: [{ jsonDocument: true }] },
+          { description: "", fields: [{ jsonDocument: false }] },
+          {
+            fields: [
+              { jsonDocument: false },
+              { label: "Secret file", jsonDocument: true }
+            ]
+          }
+        ]
+      }
+    });
+  });
+
+  it.each([
+    ["a list", [], "it isn't a list of settings"],
+    ["no name", { ...FABRIKAM, name: undefined }, "`name` must be"],
+    [
+      "a name that isn't safe in an ID",
+      { ...FABRIKAM, name: 'x"><script>' },
+      "`name` must be"
+    ],
+    [
+      "a built-in cloud",
+      { ...FABRIKAM, name: "gcp" },
+      "the Canvas has Google Cloud built in"
+    ],
+    [
+      "an image by tag",
+      { ...FABRIKAM, image: "ghcr.io/fabrikam/plugin-fabrikam:1.0.0" },
+      "`image` must name the plugin's image by digest"
+    ],
+    ["no scope", { ...FABRIKAM, scope: [] }, "`scope` must list"],
+    [
+      "a scope segment that isn't a name",
+      { ...FABRIKAM, scope: ["projects", "a b"] },
+      "`scope` must list"
+    ],
+    ["no credentials", { ...FABRIKAM, credentials: [] }, "`credentials` must"],
+    [
+      "credentials that aren't a list",
+      { ...FABRIKAM, credentials: "apiKey" },
+      "`credentials` must"
+    ],
+    [
+      "a credential that isn't settings",
+      { ...FABRIKAM, credentials: ["apiKey"] },
+      "needs a kind"
+    ],
+    [
+      "a credential with no kind",
+      { ...FABRIKAM, credentials: [{ fields: ["key"] }] },
+      "needs a kind"
+    ],
+    [
+      "a credential with no fields",
+      { ...FABRIKAM, credentials: [{ kind: "apiKey" }] },
+      "the credential apiKey needs a list of fields"
+    ]
+  ])("refuses %s", (_case, value, error) => {
+    const result = parsePluginCloud(value);
+    expect(result).toMatchObject({ ok: false });
+    expect(!result.ok && result.error).toContain(error);
+  });
+});

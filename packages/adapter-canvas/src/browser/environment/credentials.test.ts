@@ -97,8 +97,14 @@ function buildGcpElements() {
   return elements;
 }
 
-function renderPage(repo = "octo/app", awsEnabled = false, gcpEnabled = false) {
+function renderPage(
+  repo = "octo/app",
+  awsEnabled = false,
+  gcpEnabled = false,
+  arrange: (browser: FakeBrowser) => void = () => {}
+) {
   const browser = createFakeBrowser();
+  arrange(browser);
   const elements = buildElements();
   for (const element of Object.values(elements)) browser.document.add(element);
   const gcp = buildGcpElements();
@@ -1900,6 +1906,89 @@ describe("AWS verification", () => {
     deferred.reject(new Error("late network failure"));
     await expect(flushPromises()).resolves.not.toThrow();
     expect(page.elements.credVerifyStatus.innerHTML).toBe(statusBefore);
+  });
+});
+
+describe("a cloud from a plugin", () => {
+  // The panel credentialFormMarkup renders for a cloud with two sign-ins.
+  function pluginPage() {
+    const panel = createFakeElement("cred-panel-plugin-fabrikam");
+    panel.setAttribute("data-plugin-cloud", "fabrikam");
+    panel.style.display = "none";
+    const key = createFakeInput("plugin-fabrikam-apiKey-key");
+    const choice = createFakeSelect("plugin-fabrikam-sign-in");
+    const signIns = ["apiKey", "accessToken"].map((kind) => {
+      const group = createFakeElement(`sign-in-${kind}`);
+      group.setAttribute("data-plugin-cloud-sign-in", kind);
+      return group;
+    });
+    const page = renderPage("octo/app", false, false, (browser) => {
+      browser.document.addSelectorAll("[data-plugin-cloud]", [panel]);
+      browser.document.addSelectorAll("[data-plugin-cloud-field]", [key]);
+      browser.net.handle(`${GITHUB_IDENTITY_PATH}?fresh=1`, () =>
+        jsonResponse({ actingLogin: "octocat", actingHasPackages: true })
+      );
+      browser.net.handle(`${CREDENTIAL_PROFILES_PATH}?repo=octo%2Fapp`, () =>
+        jsonResponse({ profiles: [] })
+      );
+      panel.matches.set("[data-plugin-cloud-sign-in-choice]", [choice]);
+      panel.matches.set("[data-plugin-cloud-sign-in]", signIns);
+    });
+    const choose = (provider: string): void => {
+      page.elements.credProviderSelect.value = provider;
+      page.elements.credProviderSelect.dispatch("change");
+    };
+    return { ...page, panel, key, choice, signIns, choose };
+  }
+
+  it("shows only its own panel, and can't be saved", async () => {
+    const page = pluginPage();
+    page.elements.newCredBtn.dispatch("click");
+    await flushPromises();
+    page.choose("fabrikam");
+    expect(page.panel.style.display).toBe("");
+    expect(page.elements.credPanelAzure.style.display).toBe("none");
+    expect(page.elements.credPanelAws.style.display).toBe("none");
+    expect(page.elements.credVerifyHint.style.display).toBe("none");
+    expect(page.elements.saveCredBtn.disabled).toBe(true);
+
+    page.choose("azure");
+    expect(page.panel.style.display).toBe("none");
+    expect(page.elements.credPanelAzure.style.display).toBe("");
+    expect(page.elements.credVerifyHint.style.display).toBe("");
+  });
+
+  it("shows the fields of the chosen sign-in", () => {
+    const page = pluginPage();
+    page.choice.value = "accessToken";
+    page.choice.dispatch("change");
+    expect(page.signIns.map((group) => group.style.display)).toEqual([
+      "none",
+      ""
+    ]);
+  });
+
+  it.each([
+    ["another provider is chosen", "azure"],
+    ["the form is left", "cancel"]
+  ])("forgets the key when %s", async (_case, action) => {
+    const page = pluginPage();
+    page.elements.newCredBtn.dispatch("click");
+    page.choose("fabrikam");
+    page.key.value = "a-key";
+    if (action === "cancel") page.elements.cancelCredBtn.dispatch("click");
+    else page.choose(action);
+    await flushPromises();
+    expect(page.key.value).toBe("");
+  });
+
+  it("forgets the key when the wizard's form is cancelled", () => {
+    const page = pluginPage();
+    page.controller.startWizardCreation();
+    page.choose("fabrikam");
+    page.key.value = "a-key";
+    page.elements.cancelCredBtn.dispatch("click");
+    expect(page.key.value).toBe("");
   });
 });
 

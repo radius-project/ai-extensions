@@ -8,12 +8,14 @@
 // supported — a profile with the wrong values is deleted and recreated — so the
 // listing offers Delete Profile as its only row action.
 
+import type { PluginClouds } from "../../plugin-clouds.js";
 import { credentialFormMarkup } from "./credential-form.js";
 
 export function credentialsPaneMarkup(
   activeSubtab: string,
   awsEnabled: boolean,
-  gcpEnabled = false
+  gcpEnabled = false,
+  pluginClouds?: PluginClouds
 ): string {
   return `<!-- ══════════════ CREDENTIALS SUBTAB ══════════════ -->
 <section id="pane-credentials" style="${
@@ -42,7 +44,7 @@ export function credentialsPaneMarkup(
      #env-cred-form-host and returns it here, so the form exists exactly once
      and its element IDs stay unique in the document. -->
 <div id="cred-form" style="display:none;">
-${credentialFormMarkup(awsEnabled, gcpEnabled)}
+${credentialFormMarkup(awsEnabled, gcpEnabled, pluginClouds)}
 </div>
 </section>`;
 }

@@ -125,6 +125,7 @@ import {
 import { createAwsTrustRepairService } from "./server/services/aws-trust-repair.js";
 import { requireCurrentAwsWorkflows } from "./server/services/aws-workflow-compatibility.js";
 import { appParams } from "./bicep.js";
+import { readPluginClouds } from "./plugin-clouds.js";
 import {
   commitWorkspaceBranchResolution,
   createWorkspaceGitHub,
@@ -1763,6 +1764,7 @@ export function createInstanceRequestCoordinator(
     if (page === "credentials" || page === "environment") {
       state.activeSubtab =
         page === "credentials" ? "credentials" : "environments";
+      state.pluginClouds = await readPluginClouds(state.workspacePath);
     }
     state.awsEnabled = awsEnabled;
     state.gcpEnabled = gcpEnabled;

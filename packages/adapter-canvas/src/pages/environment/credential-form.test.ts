@@ -3,6 +3,9 @@ import {
   unlabelledSelectIds,
   unlabelledTextInputIds
 } from "../../../test/support/pages/labelled-controls.js";
+import { parsePluginCloud, type PluginCloud } from "@radius-project/core";
+import { parse as parseYaml } from "yaml";
+import { fabrikamDescription } from "../../../test/support/pages/plugin-cloud.js";
 import { credentialFormMarkup } from "./credential-form.js";
 
 describe("credentialFormMarkup", () => {
@@ -111,5 +114,89 @@ describe("credentialFormMarkup", () => {
       expect(on).toContain(`id="${id}"`);
     }
     expect(unlabelledTextInputIds(on)).toEqual([]);
+  });
+
+  describe("with a cloud from a plugin", () => {
+    function fabrikam(changes: Partial<PluginCloud> = {}): PluginCloud {
+      const parsed = parsePluginCloud(parseYaml(fabrikamDescription()));
+      if (!parsed.ok) throw new Error(parsed.error);
+      return { ...parsed.cloud, ...changes };
+    }
+    const markup = (cloud: PluginCloud, problems: string[] = []) =>
+      credentialFormMarkup(false, false, { clouds: [cloud], problems });
+
+    it("offers the cloud and asks for what its plugin lists", () => {
+      const html = markup(fabrikam());
+      expect(html).toContain('<option value="fabrikam">Fabrikam</option>');
+      expect(html).toContain('id="cred-panel-plugin-fabrikam"');
+      expect(html).toContain(
+        "Fabrikam comes from the plugin ghcr.io/fabrikam/plugin-fabrikam."
+      );
+      expect(html).toContain(
+        '<label for="plugin-fabrikam-projects">Project</label>'
+      );
+      expect(html).toContain(
+        '<label for="plugin-fabrikam-regions">Region</label>'
+      );
+      expect(html).toMatch(
+        /<input id="plugin-fabrikam-apiKey-key"[^>]*type="password"/
+      );
+      expect(html).toContain("sends in the X-Fabrikam-Key header.");
+      expect(html).not.toContain("data-plugin-cloud-sign-in-choice");
+      expect(unlabelledTextInputIds(html)).toEqual([]);
+    });
+
+    it("asks which way to sign in when there are several", () => {
+      const html = markup(
+        fabrikam({
+          signIns: [
+            {
+              kind: "serviceAccountKey",
+              label: "Service account key",
+              description: "A JSON file.",
+              fields: [{ name: "key", label: "Key", jsonDocument: true }]
+            },
+            {
+              kind: "accessToken",
+              label: "Access token",
+              description: "",
+              fields: [{ name: "token", label: "Token", jsonDocument: false }]
+            }
+          ]
+        })
+      );
+      expect(html).toContain(
+        '<option value="accessToken">Access token</option>'
+      );
+      expect(html).toMatch(
+        /<textarea id="plugin-fabrikam-serviceAccountKey-key"/
+      );
+      expect(html).toMatch(
+        /data-plugin-cloud-sign-in="accessToken" style="[^"]*display:none;"/
+      );
+      expect(unlabelledSelectIds(html)).toEqual([]);
+    });
+
+    it("escapes everything the plugin and its file say", () => {
+      const hostile = '<img src=x onerror="alert(1)">';
+      const html = markup(
+        fabrikam({
+          displayName: hostile,
+          image: `${hostile}@sha256:0`,
+          scope: [{ name: "projects", label: hostile, jsonDocument: false }],
+          signIns: [
+            {
+              kind: "apiKey",
+              label: hostile,
+              description: hostile,
+              fields: [{ name: "key", label: hostile, jsonDocument: false }]
+            }
+          ]
+        }),
+        [hostile]
+      );
+      expect(html).not.toContain("<img");
+      expect(html).toContain('role="alert">&lt;img');
+    });
   });
 });

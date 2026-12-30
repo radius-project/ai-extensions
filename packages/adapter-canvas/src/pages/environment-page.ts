@@ -101,7 +101,12 @@ ${environmentsPaneMarkup({
   deployDefaultBranch,
   gcpEnabled
 })}
-${credentialsPaneMarkup(activeSubtab, awsEnabled, gcpEnabled)}
+${credentialsPaneMarkup(
+  activeSubtab,
+  awsEnabled,
+  gcpEnabled,
+  state.pluginClouds
+)}
 
 ${confirmDialogMarkup()}
 

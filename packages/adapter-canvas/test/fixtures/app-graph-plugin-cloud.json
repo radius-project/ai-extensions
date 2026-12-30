@@ -1,0 +1,70 @@
+{
+  "resources": [
+    {
+      "connections": [
+        {
+          "direction": "Inbound",
+          "id": "/planes/radius/local/resourcegroups/default/providers/Radius.Compute/containers/web",
+          "kind": "Dependency"
+        }
+      ],
+      "diffHash": "sha256:5da5b1047feabb36fd79432c74edc145b4a12e1513d8d8b62173f462647e9053",
+      "id": "/planes/radius/local/resourcegroups/default/providers/Fabrikam.Queue/Topic/events",
+      "name": "events",
+      "outputResources": [],
+      "properties": {
+        "name": "photo-share-events"
+      },
+      "provisioningState": "NotSpecified",
+      "type": "Fabrikam.Queue/Topic"
+    },
+    {
+      "connections": [
+        {
+          "direction": "Inbound",
+          "id": "/planes/radius/local/resourcegroups/default/providers/Radius.Compute/containers/web",
+          "kind": "Dependency"
+        }
+      ],
+      "diffHash": "sha256:c0049650baef7568427699d3a0940786a4e407c2679fcc62c2844e73edb3e40e",
+      "id": "/planes/radius/local/resourcegroups/default/providers/Fabrikam.Storage/Bucket/photos",
+      "name": "photos",
+      "outputResources": [],
+      "properties": {
+        "name": "photo-share-uploads",
+        "versioning": true
+      },
+      "provisioningState": "NotSpecified",
+      "type": "Fabrikam.Storage/Bucket"
+    },
+    {
+      "connections": [
+        {
+          "direction": "Outbound",
+          "id": "/planes/radius/local/resourcegroups/default/providers/Fabrikam.Queue/Topic/events",
+          "kind": "Dependency"
+        },
+        {
+          "direction": "Outbound",
+          "id": "/planes/radius/local/resourcegroups/default/providers/Fabrikam.Storage/Bucket/photos",
+          "kind": "Dependency"
+        }
+      ],
+      "diffHash": "sha256:ddc8d192a6dbdf2704eddbf7f06f38815f225ac001371ba5b31d941772d5bf4b",
+      "id": "/planes/radius/local/resourcegroups/default/providers/Radius.Compute/containers/web",
+      "name": "web",
+      "outputResources": [],
+      "properties": {
+        "application": "[reference('app').id]",
+        "containers": {
+          "web": {
+            "image": "ghcr.io/contoso/photo-share:1.0.0"
+          }
+        },
+        "environment": "[parameters('environment')]"
+      },
+      "provisioningState": "NotSpecified",
+      "type": "Radius.Compute/containers"
+    }
+  ]
+}

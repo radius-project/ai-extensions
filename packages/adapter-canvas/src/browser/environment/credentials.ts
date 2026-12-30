@@ -443,6 +443,15 @@ export function initializeCredentialsPane(
   const gcpInputs = [gcpProjectId, gcpProjectNumber, gcpRegion].filter(
     (control) => control !== null
   );
+  // One panel for each cloud a Radius plugin adds, built from its description.
+  const pluginPanels = context.dom.all(
+    context.dom.document,
+    "[data-plugin-cloud]"
+  );
+  const pluginFields = context.dom.all(
+    context.dom.document,
+    "[data-plugin-cloud-field]"
+  );
   const credTableBody = context.dom.byId("cred-table-body");
   const newCredBtn = context.dom.byId("new-cred-btn");
   const cancelCredBtn = context.dom.byId("cancel-cred-btn");
@@ -546,15 +555,33 @@ export function initializeCredentialsPane(
     updateSaveState();
   };
 
+  // Nothing keeps these values, so a key never outlives its panel.
+  const clearPluginFields = (): void => {
+    for (const field of pluginFields) Reflect.set(field, "value", "");
+  };
+
+  const isPluginCloud = (provider: string): boolean =>
+    pluginPanels.some(
+      (panel) => panel.getAttribute("data-plugin-cloud") === provider
+    );
+
   const applyProvider = (provider: string): void => {
     const shown =
-      provider === "aws" || (provider === "gcp" && credPanelGcp) ?
+      (
+        isPluginCloud(provider) ||
+        provider === "aws" ||
+        (provider === "gcp" && credPanelGcp)
+      ) ?
         provider
       : "azure";
     credPanelAzure.style.display = shown === "azure" ? "" : "none";
     credPanelAws.style.display = shown === "aws" ? "" : "none";
     if (credPanelGcp)
       credPanelGcp.style.display = shown === "gcp" ? "" : "none";
+    for (const panel of pluginPanels)
+      panel.style.display =
+        panel.getAttribute("data-plugin-cloud") === shown ? "" : "none";
+    clearPluginFields();
   };
 
   const commandActions = new Map<DomElement, CommandActionHandle>();
@@ -595,7 +622,9 @@ export function initializeCredentialsPane(
     mountCommandAction(credVerifyAction, null, "cred-verify");
     credVerifyStatus.style.display = "none";
     credVerifyStatus.innerHTML = "";
-    credVerifyHint.style.display = "";
+    // A plugin's cloud can't be verified yet, and its panel says so.
+    credVerifyHint.style.display =
+      isPluginCloud(credProviderSelect.value) ? "none" : "";
     updateSaveState();
   };
 
@@ -726,6 +755,7 @@ export function initializeCredentialsPane(
 
   const showLanding = (): void => {
     formToken += 1;
+    clearPluginFields();
     setSaving(false);
     credForm.style.display = "none";
     credLanding.style.display = "";
@@ -751,6 +781,7 @@ export function initializeCredentialsPane(
     // showLanding does for the standalone form; otherwise a save that resolves
     // after Cancel still passes the token check and reports a created profile.
     formToken += 1;
+    clearPluginFields();
     setSaving(false);
     wizardFormHost.style.display = "none";
     wizardStepCard.style.display = "";
@@ -906,6 +937,25 @@ export function initializeCredentialsPane(
     applyProvider(credProviderSelect.value);
     resetVerification();
   });
+
+  for (const panel of pluginPanels) {
+    for (const choice of context.dom.all(
+      panel,
+      "[data-plugin-cloud-sign-in-choice]"
+    )) {
+      scope.on(choice, "change", () => {
+        const kind = Reflect.get(choice, "value");
+        for (const signIn of context.dom.all(
+          panel,
+          "[data-plugin-cloud-sign-in]"
+        ))
+          signIn.style.display =
+            signIn.getAttribute("data-plugin-cloud-sign-in") === kind ?
+              ""
+            : "none";
+      });
+    }
+  }
 
   for (const input of [awsAccountId, awsRegion, ...gcpInputs]) {
     scope.on(input, "input", () => resetVerification());

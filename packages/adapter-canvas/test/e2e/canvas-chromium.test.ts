@@ -100,6 +100,7 @@ import {
   waitForIdleSession,
   waitForSignedInShell
 } from "../e2e-cloud/support/copilot-app-ui.js";
+import { fabrikamDescription } from "../support/pages/plugin-cloud.js";
 import { observeCloudDiscovery } from "../e2e-cloud/support/cloud-discovery-diagnostics.js";
 
 for (const host of ["page", "frame"] as const) {
@@ -6537,6 +6538,62 @@ test.describe("Radius Canvas in Chromium", () => {
           request.path === "/api/verify-azure-login"
       )
     ).toBe(false);
+  });
+
+  test("takes a cloud it has no code for from its plugin's file to the form and the graph @safety", async ({
+    page,
+    canvas
+  }) => {
+    const clouds = path.join(canvas.workspacePath, ".radius", "clouds");
+    await fs.mkdir(clouds, { recursive: true });
+    await fs.writeFile(
+      path.join(clouds, "fabrikam.yaml"),
+      fabrikamDescription()
+    );
+    await gotoCanvas(page, canvas, "environment");
+    await page.locator("#new-env-btn").click();
+    await page.locator("#env-profile-button").click();
+    await page.locator("#env-create-profile-link").click();
+    await page.getByLabel("Provider").selectOption({ label: "Fabrikam" });
+    const panel = page.locator("#cred-panel-plugin-fabrikam");
+    await expect(panel.getByLabel("Project")).toBeVisible();
+    await expect(panel.getByLabel("Region")).toBeVisible();
+    await expect(page.getByLabel("Tenant ID")).toBeHidden();
+    const key = panel.getByLabel("Key");
+    await expect(key).toHaveAttribute("type", "password");
+    await key.fill("not-a-real-key");
+    await expect(page.locator("#save-cred-btn")).toBeDisabled();
+    await expectNoWcagViolations(page);
+
+    // Nothing sends the key, and leaving its panel forgets it.
+    await page.getByLabel("Provider").selectOption("azure");
+    await page.getByLabel("Provider").selectOption("fabrikam");
+    await expect(key).toHaveValue("");
+    expect(JSON.stringify(canvas.requests)).not.toContain("not-a-real-key");
+
+    // What `rad app graph` answers for an app that uses the cloud's own types,
+    // once Radius names a resource by its alias.
+    const graph = await fs.readFile(
+      new URL("../fixtures/app-graph-plugin-cloud.json", import.meta.url),
+      "utf8"
+    );
+    const scenario = defaultFakeCliScenario();
+    for (const command of scenario.commands)
+      if (command.tool === "rad" && command.argsPrefix?.[1] === "graph")
+        command.writeFiles = [{ path: "app-graph.json", content: graph }];
+    await canvas.setScenario(scenario);
+    await gotoCanvas(page, canvas, "graph");
+    await expect(page.locator(".rad-node__title")).toHaveText([
+      "events",
+      "photos",
+      "web"
+    ]);
+    await expect(page.locator(".rad-node__type")).toHaveText([
+      "Queue/Topic",
+      "Storage/Bucket",
+      "Compute/containers"
+    ]);
+    await expect(page.locator(".react-flow__edge")).toHaveCount(2);
   });
 
   test.describe("with the AWS developer switch on", () => {
