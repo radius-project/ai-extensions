@@ -856,6 +856,18 @@ describe("profileDetailSpecs", () => {
     expect(textOf(specs)).toContain("contoso-dev · us-central1");
   });
 
+  it("says a plugin cloud's key isn't checked yet instead of calling it verified", () => {
+    const text = textOf(
+      profileDetailSpecs(
+        { name: "dev", provider: "fabrikam", scope: { regions: "region-1" } },
+        "fabrikam"
+      )
+    );
+    expect(text).toContain("Region: region-1");
+    expect(text).toContain("The first deploy checks the key.");
+    expect(text).not.toContain("Verified");
+  });
+
   it("omits the GCP project line when both fields are blank", () => {
     const specs = profileDetailSpecs(
       { ...GCP_PROFILE, projectId: undefined, region: undefined },

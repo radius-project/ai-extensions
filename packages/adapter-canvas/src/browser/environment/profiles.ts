@@ -472,7 +472,7 @@ export function profileDetailSpecs(
       {
         tag: "div",
         attrs: { style: `${TERTIARY_STYLE}margin-bottom:4px;` },
-        text: "Radius signs in with a key that you enter next. GitHub keeps it as a secret on the environment."
+        text: "Radius signs in with a key that you enter next. GitHub keeps it as a secret on the environment. The first deploy checks the key."
       },
       ...Object.entries(profile.scope).map(([segment, value]): ElementSpec => ({
         tag: "div",
@@ -486,7 +486,10 @@ export function profileDetailSpecs(
         ]
       }))
     );
-  } else if (provider === "gcp") {
+    // Nothing has checked the key yet, so this profile isn't "Verified".
+    return specs;
+  }
+  if (provider === "gcp") {
     specs.push({
       tag: "div",
       attrs: { style: `${TERTIARY_STYLE}margin-bottom:4px;` },
