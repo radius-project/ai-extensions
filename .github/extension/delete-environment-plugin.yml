@@ -154,6 +154,7 @@ jobs:
         with:
           prototype: ${{ vars.RADIUS_CLOUD_PROTOTYPE }}
           plain-http-registry: ${{ steps.cloud.outputs.plain-http-registry }}
+          ghcr-token: ${{ startsWith(vars.RADIUS_CLOUD_IMAGE, 'ghcr.io/') && github.token || '' }}
 
       - name: Restore Radius state
         id: restore-state

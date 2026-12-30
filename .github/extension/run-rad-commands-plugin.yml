@@ -156,6 +156,7 @@ jobs:
         with:
           prototype: ${{ vars.RADIUS_CLOUD_PROTOTYPE }}
           plain-http-registry: ${{ steps.cloud.outputs.plain-http-registry }}
+          ghcr-token: ${{ startsWith(vars.RADIUS_CLOUD_IMAGE, 'ghcr.io/') && github.token || '' }}
 
       - name: Load Radius contrib catalog
         uses: radius-project/ai-extensions/.github/extension/actions/load-contrib-catalog@{{RADIUS_REF}}
