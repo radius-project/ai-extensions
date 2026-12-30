@@ -1,4 +1,4 @@
-import { getPlatform } from "./index.js";
+import { getPlatform, PLATFORMS } from "./index.js";
 
 // A cloud that a Radius plugin adds. The Canvas has no code for it: everything
 // here comes from the plugin's description, a file in the repository with the
@@ -13,6 +13,8 @@ export interface PluginCloudField {
   label: string;
   /** The value is a JSON document, such as a service account key. */
   jsonDocument: boolean;
+  /** The value must never be shown, logged, or written to a file. */
+  secret: boolean;
 }
 
 /** One way to sign in to the cloud. */
@@ -33,12 +35,24 @@ export interface PluginCloud {
   signIns: readonly PluginCloudSignIn[];
 }
 
+// The GitHub environment variable that names an environment's cloud when a
+// plugin adds it. Azure, AWS, and GCP environments have markers of their own,
+// which win.
+export const PLUGIN_CLOUD_VARIABLE = "RADIUS_CLOUD";
+
 export type PluginCloudResult =
   { ok: true; cloud: PluginCloud } | { ok: false; error: string };
 
 // Radius's own rules: see Validate in its pkg/plugin/folder.
 const CLOUD_NAME = /^[a-z][a-z0-9]*$/;
-const FIELD_NAME = /^[A-Za-z][A-Za-z0-9]*$/;
+const RESERVED_NAMES: ReadonlySet<string> = new Set([
+  ...PLATFORMS.map((platform) => platform.id),
+  "kubernetes",
+  "local",
+  "radius",
+  "system"
+]);
+const FIELD_NAME = /^[A-Za-z][A-Za-z0-9_-]*$/;
 const IMAGE_BY_DIGEST = /^[a-z0-9][^\s@]*@sha256:[0-9a-f]{64}$/;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -56,9 +70,13 @@ function fieldNames(value: unknown): string[] | null {
   return names.every((name) => FIELD_NAME.test(name)) ? names : null;
 }
 
-// "secretKey" reads "Secret key". cloud.yaml has no labels of its own.
+// "secretKey" and "secret_key" both read "Secret key".
 function label(name: string): string {
-  const words = name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase();
+  const words = name
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/[_-]+/g, " ")
+    .toLowerCase()
+    .replace(/\b(api|id|url)\b/g, (word) => word.toUpperCase());
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
@@ -71,14 +89,18 @@ function parseSignIn(value: unknown): PluginCloudSignIn | string {
   const jwt = isRecord(value.jwtBearer) ? value.jwtBearer : {};
   const documentField =
     value.auth === "jwtBearer" ? text(jwt.keyField) || "key" : "";
+  const labels = isRecord(value.labels) ? value.labels : {};
+  // A plugin that doesn't say which fields are secret gets all of them hidden.
+  const secret = Array.isArray(value.secret) ? value.secret : names;
   return {
     kind,
     label: label(kind),
     description: text(value.description),
     fields: names.map((name) => ({
       name,
-      label: label(name),
-      jsonDocument: name === documentField
+      label: text(labels[name]) || label(name),
+      jsonDocument: name === documentField,
+      secret: secret.includes(name)
     }))
   };
 }
@@ -94,6 +116,7 @@ export function parsePluginCloud(value: unknown): PluginCloudResult {
     return fail(
       `the Canvas has ${builtIn.displayName} built in, so it doesn't use the plugin`
     );
+  if (!isPluginCloudName(name)) return fail(`Radius uses the name ${name}`);
   const image = text(value.image);
   if (!IMAGE_BY_DIGEST.test(image))
     return fail("`image` must name the plugin's image by digest");
@@ -118,9 +141,21 @@ export function parsePluginCloud(value: unknown): PluginCloudResult {
       scope: scope.map((segment) => ({
         name: segment,
         label: label(segment.replace(/s$/, "")),
-        jsonDocument: false
+        jsonDocument: false,
+        secret: false
       })),
       signIns
     }
   };
+}
+
+/** Whether `name` can be the name of a cloud that a plugin adds. */
+export function isPluginCloudName(name: string): boolean {
+  return CLOUD_NAME.test(name) && !RESERVED_NAMES.has(name);
+}
+
+/** The plugin cloud an environment's variables name, or "" for none. */
+export function pluginCloudOf(variables: Record<string, string>): string {
+  const name = variables[PLUGIN_CLOUD_VARIABLE] ?? "";
+  return isPluginCloudName(name) ? name : "";
 }

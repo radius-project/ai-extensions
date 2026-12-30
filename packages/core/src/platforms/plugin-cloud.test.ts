@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parsePluginCloud } from "./plugin-cloud.js";
+import { parsePluginCloud, pluginCloudOf } from "./plugin-cloud.js";
 
 const IMAGE = `ghcr.io/fabrikam/plugin-fabrikam@sha256:${"a".repeat(64)}`;
 
@@ -31,15 +31,27 @@ describe("parsePluginCloud", () => {
         displayName: "Fabrikam",
         image: IMAGE,
         scope: [
-          { name: "projects", label: "Project", jsonDocument: false },
-          { name: "regions", label: "Region", jsonDocument: false }
+          {
+            name: "projects",
+            label: "Project",
+            jsonDocument: false,
+            secret: false
+          },
+          {
+            name: "regions",
+            label: "Region",
+            jsonDocument: false,
+            secret: false
+          }
         ],
         signIns: [
           {
             kind: "apiKey",
-            label: "Api key",
+            label: "API key",
             description: "An API key.",
-            fields: [{ name: "key", label: "Key", jsonDocument: false }]
+            fields: [
+              { name: "key", label: "Key", jsonDocument: false, secret: true }
+            ]
           }
         ]
       }
@@ -81,6 +93,38 @@ describe("parsePluginCloud", () => {
     });
   });
 
+  // What `rad cloud install` writes for a credential with several fields.
+  it("takes the plugin's labels and secret fields, and hides every field without them", () => {
+    const fields = ["access_key", "secret_key", "userId"];
+    const parse = (extra: Record<string, unknown>) => {
+      const result = parsePluginCloud({
+        ...FABRIKAM,
+        credentials: [{ kind: "apiKey", fields, ...extra }]
+      });
+      if (!result.ok) throw new Error(result.error);
+      return result.cloud.signIns[0].fields.map((field) => [
+        field.label,
+        field.secret
+      ]);
+    };
+    expect(
+      parse({
+        labels: { access_key: "Access key ID", secret_key: 7 },
+        secret: ["secret_key"]
+      })
+    ).toEqual([
+      ["Access key ID", false],
+      ["Secret key", true],
+      ["User ID", false]
+    ]);
+    for (const secret of [undefined, "secret_key"])
+      expect(parse({ secret })).toEqual([
+        ["Access key", true],
+        ["Secret key", true],
+        ["User ID", true]
+      ]);
+  });
+
   it.each([
     ["a list", [], "it isn't a list of settings"],
     ["no name", { ...FABRIKAM, name: undefined }, "`name` must be"],
@@ -93,6 +137,11 @@ describe("parsePluginCloud", () => {
       "a built-in cloud",
       { ...FABRIKAM, name: "gcp" },
       "the Canvas has Google Cloud built in"
+    ],
+    [
+      "a name Radius uses",
+      { ...FABRIKAM, name: "kubernetes" },
+      "Radius uses the name kubernetes"
     ],
     [
       "an image by tag",
@@ -130,5 +179,18 @@ describe("parsePluginCloud", () => {
     const result = parsePluginCloud(value);
     expect(result).toMatchObject({ ok: false });
     expect(!result.ok && result.error).toContain(error);
+  });
+});
+
+describe("pluginCloudOf", () => {
+  it.each([
+    [{ RADIUS_CLOUD: "fabrikam" }, "fabrikam"],
+    [{}, ""],
+    [{ RADIUS_CLOUD: "" }, ""],
+    [{ RADIUS_CLOUD: "../secrets" }, ""],
+    // A built-in cloud has a marker of its own, so this can't stand in for it.
+    [{ RADIUS_CLOUD: "azure" }, ""]
+  ])("reads %j as %j", (variables, cloud) => {
+    expect(pluginCloudOf(variables)).toBe(cloud);
   });
 });

@@ -154,13 +154,27 @@ describe("credentialFormMarkup", () => {
               kind: "serviceAccountKey",
               label: "Service account key",
               description: "A JSON file.",
-              fields: [{ name: "key", label: "Key", jsonDocument: true }]
+              fields: [
+                {
+                  name: "key",
+                  label: "Key",
+                  jsonDocument: true,
+                  secret: true
+                }
+              ]
             },
             {
               kind: "accessToken",
               label: "Access token",
               description: "",
-              fields: [{ name: "token", label: "Token", jsonDocument: false }]
+              fields: [
+                {
+                  name: "account",
+                  label: "Account",
+                  jsonDocument: false,
+                  secret: false
+                }
+              ]
             }
           ]
         })
@@ -169,7 +183,10 @@ describe("credentialFormMarkup", () => {
         '<option value="accessToken">Access token</option>'
       );
       expect(html).toMatch(
-        /<textarea id="plugin-fabrikam-serviceAccountKey-key"/
+        /<textarea id="plugin-fabrikam-serviceAccountKey-key"[^>]*-webkit-text-security:disc;/
+      );
+      expect(html).toMatch(
+        /<input id="plugin-fabrikam-accessToken-account"[^>]*type="text"/
       );
       expect(html).toMatch(
         /data-plugin-cloud-sign-in="accessToken" style="[^"]*display:none;"/
@@ -183,13 +200,27 @@ describe("credentialFormMarkup", () => {
         fabrikam({
           displayName: hostile,
           image: `${hostile}@sha256:0`,
-          scope: [{ name: "projects", label: hostile, jsonDocument: false }],
+          scope: [
+            {
+              name: "projects",
+              label: hostile,
+              jsonDocument: false,
+              secret: false
+            }
+          ],
           signIns: [
             {
               kind: "apiKey",
               label: hostile,
               description: hostile,
-              fields: [{ name: "key", label: hostile, jsonDocument: false }]
+              fields: [
+                {
+                  name: "key",
+                  label: hostile,
+                  jsonDocument: false,
+                  secret: true
+                }
+              ]
             }
           ]
         }),

@@ -91,6 +91,8 @@ export interface RecipePackEntry {
   resourceType: string;
   kind: string;
   source: string;
+  // The recipe's registry is read over plain HTTP, as a local one is.
+  plainHttp?: true;
 }
 
 // Curated map: normalized recipe source → the primary concrete resource its
@@ -369,6 +371,7 @@ export function parseRecipePack(content: string): RecipePackEntry[] {
     const resourceType = match[1];
     let kind: string | null = null;
     let source: string | null = null;
+    let plainHttp = false;
 
     let i = entryRegex.lastIndex;
     let depth = 1;
@@ -383,13 +386,19 @@ export function parseRecipePack(content: string): RecipePackEntry[] {
           const line = content.slice(lineStart, i + 1);
           kind ??= line.match(/\bkind\s*:\s*'([^']+)'/)?.[1] ?? null;
           source ??= line.match(/\bsource\s*:\s*'([^']+)'/)?.[1] ?? null;
+          plainHttp ||= /^\s*plainHttp\s*:\s*true\b/.test(line);
         }
         lineStart = i + 1;
       }
     }
 
     if (!source) continue;
-    entries.push({ resourceType, kind: kind || "bicep", source });
+    entries.push({
+      resourceType,
+      kind: kind || "bicep",
+      source,
+      ...(plainHttp ? { plainHttp } : {})
+    });
   }
 
   return entries;

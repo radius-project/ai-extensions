@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { hashAppBicep } from "../../app-bicep-hash.js";
+import type { PlannedRecipeReader } from "../services/planned-recipes.js";
 import {
   createGraphOrchestrator,
   enrichPlannedGraph,
@@ -208,7 +209,7 @@ export interface GraphWorkflowDependencies<
   isCurrentPlannedGraphRequest(state: CanvasState, generation: number): boolean;
   // Both recipe seams arrive with the GitHub client already bound, so this
   // module never holds one.
-  fetchRecipePack(provider: string): Promise<unknown[]>;
+  fetchRecipePack: PlannedRecipeReader;
   resolveRecipeOutputs(
     resources: CanvasGraphResource[],
     recipes: unknown[],
@@ -1492,8 +1493,17 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         provider,
         {
           fetchRecipePack: async (selectedProvider) => {
-            const recipes =
-              await dependencies.fetchRecipePack(selectedProvider);
+            const recipes = await dependencies.fetchRecipePack(
+              selectedProvider,
+              {
+                state,
+                repo,
+                branch,
+                resourceTypes: resources.map((resource) =>
+                  dependencies.optionalString(resource.type)
+                )
+              }
+            );
             // Surface pack recipes we couldn't map to a concrete resource so the gap
             // is visible (rather than silently rendering the abstract type). Empty
             // today for the Azure pack; fires if the pack adds a recipe source the

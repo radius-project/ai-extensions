@@ -86,3 +86,8 @@ export type { AppSourceEvaluation, AppSourceStatus } from "./app-source.js";
 
 export { fetchBicepFromRepo, fetchBicepSelectionFromRepo } from "./repo.js";
 export { fetchRecipePack, resolveRecipeOutputs } from "./recipe-resolver.js";
+export {
+  fetchPluginRecipePack,
+  pluginRecipePackPath,
+  type RecipeTemplateReader
+} from "./plugin-recipe-pack.js";

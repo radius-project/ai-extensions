@@ -12,17 +12,13 @@ import type { PluginCloud, PluginCloudField } from "@radius-project/core";
 import { NO_PLUGIN_CLOUDS, type PluginClouds } from "../../plugin-clouds.js";
 import { escapeHtml } from "../../shared.js";
 
-function pluginFieldMarkup(
-  id: string,
-  field: PluginCloudField,
-  secret: boolean
-): string {
+function pluginFieldMarkup(id: string, field: PluginCloudField): string {
   const label = `<label for="${id}">${escapeHtml(field.label)}</label>`;
   const attributes = `id="${id}" data-plugin-cloud-field autocomplete="off"`;
   const control =
     field.jsonDocument ?
-      `<textarea ${attributes} class="rad-select" style="cursor:text;" rows="5"></textarea>`
-    : `<input ${attributes} type="${secret ? "password" : "text"}" />`;
+      `<textarea ${attributes} class="rad-select" style="cursor:text;${field.secret ? " -webkit-text-security:disc;" : ""}" rows="5"></textarea>`
+    : `<input ${attributes} type="${field.secret ? "password" : "text"}" />`;
   return `<div class="rad-field">${label}${control}</div>`;
 }
 
@@ -31,7 +27,7 @@ function pluginPanelMarkup(cloud: PluginCloud): string {
   const id = `plugin-${cloud.name}`;
   const name = escapeHtml(cloud.displayName);
   const scope = cloud.scope
-    .map((field) => pluginFieldMarkup(`${id}-${field.name}`, field, false))
+    .map((field) => pluginFieldMarkup(`${id}-${field.name}`, field))
     .join("");
   const choice =
     cloud.signIns.length > 1 ?
@@ -52,7 +48,7 @@ function pluginPanelMarkup(cloud: PluginCloud): string {
       <div data-plugin-cloud-sign-in="${signIn.kind}" style="margin-top:14px;${index === 0 ? "" : " display:none;"}">
         ${signIn.fields
           .map((field) =>
-            pluginFieldMarkup(`${id}-${signIn.kind}-${field.name}`, field, true)
+            pluginFieldMarkup(`${id}-${signIn.kind}-${field.name}`, field)
           )
           .join("")}
         <div class="rad-field__help">${escapeHtml(signIn.description)}</div>

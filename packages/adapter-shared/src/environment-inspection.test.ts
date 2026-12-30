@@ -61,6 +61,27 @@ it("keeps provider fallback and unavailable verification separate from other env
   });
 });
 
+it("names a plugin's cloud, unless the environment is a built-in cloud's", async () => {
+  const result = await inspectEnvironments(
+    repo,
+    fakeRead({
+      [runs]: "",
+      [names]: "7\tprod\nstaging",
+      [variables("prod")]:
+        "RADIUS_MANAGED\ttrue\nRADIUS_CLOUD\tfabrikam\nAWS_ROLE_ARN\trole",
+      [variables("staging")]: "RADIUS_MANAGED\ttrue\nRADIUS_CLOUD\tfabrikam",
+      [deployments("prod")]: "",
+      [deployments("staging")]: ""
+    })
+  );
+  expect(result).toMatchObject({
+    environments: [
+      { provider: "aws", status: "pending" },
+      { provider: "fabrikam", status: "plan-only" }
+    ]
+  });
+});
+
 it("does not mistake a failed repository listing for an empty one", async () => {
   await expect(
     inspectEnvironments(

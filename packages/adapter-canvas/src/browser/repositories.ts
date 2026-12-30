@@ -528,6 +528,7 @@ export function environmentOptionLabel(environment: EnvironmentInfo): string {
   if (environmentIsReady(status)) return environment.name;
   if (status === "failed") return `${environment.name} (creation failed)`;
   if (status === "deleting") return `${environment.name} (being deleted…)`;
+  if (status === "plan-only") return `${environment.name} (plan only)`;
   if (environmentIsPending(status))
     return `${environment.name} (being created…)`;
   if (status === "unknown") return `${environment.name} (available)`;
@@ -561,6 +562,9 @@ export function environmentNotReadyReason(
   if (status === "deleting") {
     return `Environment "${name}" is being deleted, so it cannot be deployed to. Wait for the deletion to finish.`;
   }
+  if (status === "plan-only") {
+    return `Radius Canvas can plan for the cloud of environment "${name}", but can't deploy to it yet.`;
+  }
   if (environmentIsPending(status)) {
     return `Environment "${name}" is still being created. Wait for its credential verification to finish before deploying.`;
   }
@@ -570,6 +574,8 @@ export function environmentNotReadyReason(
 export function environmentNotReadyPhrase(status: string): string {
   if (status === "failed") return "was not created successfully";
   if (status === "deleting") return "is being deleted";
+  if (status === "plan-only")
+    return "is on a cloud the Canvas can only plan for";
   if (environmentIsPending(status)) return "is still being created";
   return "has an unknown status";
 }

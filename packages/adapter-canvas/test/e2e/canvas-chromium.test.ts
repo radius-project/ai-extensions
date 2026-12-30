@@ -7,6 +7,7 @@ import {
 } from "@radius-project/core";
 import { remediationView } from "@radius-project/core/remediations";
 import { createHash } from "node:crypto";
+import { createServer } from "node:http";
 import { promises as fs, type Dirent } from "node:fs";
 import path from "node:path";
 import AxeBuilder from "@axe-core/playwright";
@@ -6594,6 +6595,103 @@ test.describe("Radius Canvas in Chromium", () => {
       "Compute/containers"
     ]);
     await expect(page.locator(".react-flow__edge")).toHaveCount(2);
+  });
+
+  test("plans an app on a plugin's cloud from the repository's published recipe, and doesn't offer to deploy it @safety", async ({
+    page,
+    canvas
+  }) => {
+    // A registry with the one recipe the pack names.
+    const template = JSON.stringify({
+      $schema:
+        "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+      resources: { bucket: { type: "Fabrikam.Storage/Bucket@v1" } }
+    });
+    const digest = `sha256:${createHash("sha256").update(template).digest("hex")}`;
+    const manifest = JSON.stringify({
+      schemaVersion: 2,
+      layers: [
+        {
+          mediaType: "application/vnd.ms.bicep.module.layer.v1+json",
+          digest,
+          size: Buffer.byteLength(template)
+        }
+      ]
+    });
+    const registry = createServer((request, response) => {
+      const answers: Record<string, string> = {
+        "/v2/recipes/objectstorage/manifests/1.0.0": manifest,
+        [`/v2/recipes/objectstorage/blobs/${digest}`]: template
+      };
+      const answer = answers[request.url ?? ""];
+      response.writeHead(answer ? 200 : 404);
+      response.end(answer);
+    });
+    await new Promise<void>((resolve) =>
+      registry.listen(0, "127.0.0.1", resolve)
+    );
+    try {
+      const address = registry.address();
+      if (!address || typeof address === "string")
+        throw new Error("The registry has no port.");
+      await fs.writeFile(
+        path.join(
+          canvas.workspacePath,
+          ".radius",
+          "custom-recipe-pack-fabrikam.bicep"
+        ),
+        `      'Radius.Storage/objectStorage': {
+        kind: 'bicep'
+        source: '127.0.0.1:${address.port}/recipes/objectstorage:1.0.0'
+        plainHttp: true
+      }
+`
+      );
+      const scenario = defaultFakeCliScenario();
+      for (const command of scenario.commands) {
+        if (command.stdout?.startsWith("RADIUS_MANAGED\ttrue"))
+          command.stdout = "RADIUS_MANAGED\ttrue\nRADIUS_CLOUD\tfabrikam";
+        if (command.tool === "rad" && command.argsPrefix?.[1] === "graph")
+          command.writeFiles = [
+            {
+              path: "app-graph.json",
+              content: JSON.stringify({
+                resources: [
+                  {
+                    id: "/planes/radius/local/resourcegroups/default/providers/Radius.Storage/objectStorage/uploads",
+                    name: "uploads",
+                    type: "Radius.Storage/objectStorage",
+                    diffHash: `sha256:${"0".repeat(64)}`,
+                    connections: [],
+                    outputResources: []
+                  }
+                ]
+              })
+            }
+          ];
+      }
+      await canvas.setScenario(scenario);
+      await canvas.seedState({
+        ...baseCanvasState(canvas.workspacePath),
+        plannedResources: undefined
+      });
+      await gotoCanvas(page, canvas, "planned");
+      await page
+        .getByLabel("Environment", { exact: true })
+        .selectOption({ label: "fixture-environment (plan only)" });
+
+      await expect(page.locator(".rad-node__title")).toHaveText(["uploads"]);
+      await expect(page.locator(".rad-node__type")).toHaveText([
+        "Fabrikam.Storage/Bucket"
+      ]);
+      await expect(page.locator("#plan-btn")).toBeDisabled();
+      await expect(page.locator("#planned-subtitle-hint")).toContainText(
+        "is on a cloud the Canvas can only plan for"
+      );
+      await expectNoWcagViolations(page);
+    } finally {
+      registry.close();
+    }
   });
 
   test.describe("with the AWS developer switch on", () => {

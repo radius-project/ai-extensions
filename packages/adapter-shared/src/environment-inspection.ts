@@ -1,4 +1,4 @@
-import { classifyProvider } from "@radius-project/core";
+import { classifyProvider, pluginCloudOf } from "@radius-project/core";
 import {
   applyVerificationBypass,
   inspectedEnvironmentConfig,
@@ -166,7 +166,10 @@ export async function inspectEnvironments(
       }
       if (!("RADIUS_MANAGED" in vars)) return null;
 
-      const provider = classifyProvider(vars);
+      // Only the listing knows plugin clouds. Deploy and delete read the
+      // provider themselves, and refuse a cloud they have no workflow for.
+      const pluginCloud = classifyProvider(vars) ? "" : pluginCloudOf(vars);
+      const provider = classifyProvider(vars) || pluginCloud;
 
       const credentialProfile = vars.RADIUS_CREDENTIAL_PROFILE || "";
 
@@ -241,6 +244,9 @@ export async function inspectEnvironments(
         matchedRunId,
         vars.RADIUS_VERIFICATION_BYPASSED
       );
+
+      // Nothing can verify or deploy to one yet, so no run will change this.
+      if (pluginCloud) status = "plan-only";
 
       const webUrl =
         id ?

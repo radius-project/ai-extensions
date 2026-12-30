@@ -115,7 +115,8 @@ export function environmentStatusMarkup(status: string): string {
     pending: "Pending",
     unverified: "Unverified",
     deleting: "Deleting…",
-    unknown: "Available"
+    unknown: "Available",
+    "plan-only": "Plan only"
   };
   return labels[status] ?? labels.pending;
 }

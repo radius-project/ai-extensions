@@ -337,6 +337,21 @@ resource p 'Radius.Core/recipePacks@2025-08-01-preview' = {
     );
   });
 
+  it("marks a recipe read over plain HTTP, but not from its parameters", () => {
+    const entry = (extra: string) => `
+      'Radius.Messaging/queues': {
+        kind: 'bicep'
+        source: 'localhost:5000/recipes/queues:1.0.0'
+        ${extra}
+      }`;
+    expect(parseRecipePack(entry("plainHttp: true"))[0].plainHttp).toBe(true);
+    for (const other of [
+      "plainHttp: false",
+      "parameters: {\n plainHttp: true\n }"
+    ])
+      expect(parseRecipePack(entry(other))[0]).not.toHaveProperty("plainHttp");
+  });
+
   it("captures the top-level kind/source even when parameters contain nested kind keys", () => {
     // AVM entries carry `lock: { kind: 'None' }` and other nested `kind:` values
     // inside their parameters; the parser must not mistake those for the recipe kind.

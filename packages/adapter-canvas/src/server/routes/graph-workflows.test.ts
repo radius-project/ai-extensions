@@ -1,3 +1,4 @@
+import type { PlannedApp } from "../services/planned-recipes.js";
 import { describe, expect, it, vi } from "vitest";
 import { RadProcessError } from "@radius-project/adapter-shared";
 import {
@@ -124,6 +125,7 @@ interface Harness {
   order: string[];
   handoffs: HandoffCall[];
   recipePackCalls: string[];
+  plannedApps: PlannedApp[];
   recipeResolutions: Array<{
     resources: CanvasGraphResource[];
     recipes: unknown[];
@@ -180,6 +182,7 @@ function start(script: Partial<PipelineScript> = {}): Harness {
   const modelingObservations: Harness["modelingObservations"] = { count: 0 };
   const handoffs: HandoffCall[] = [];
   const recipePackCalls: string[] = [];
+  const plannedApps: PlannedApp[] = [];
   const recipeResolutions: Harness["recipeResolutions"] = [];
   const harnessScript: PipelineScript = {
     selections: {},
@@ -323,8 +326,9 @@ function start(script: Partial<PipelineScript> = {}): Harness {
     addGraphProgress,
     beginPlannedGraphRequest,
     isCurrentPlannedGraphRequest,
-    fetchRecipePack: (provider) => {
+    fetchRecipePack: (provider, app) => {
       recipePackCalls.push(provider);
+      plannedApps.push(app);
       if (harnessScript.recipePackThrows) {
         return Promise.reject(harnessScript.recipePackThrows);
       }
@@ -362,6 +366,7 @@ function start(script: Partial<PipelineScript> = {}): Harness {
     order,
     handoffs,
     recipePackCalls,
+    plannedApps,
     recipeResolutions,
     recipes,
     plannedOutputs,
@@ -1909,7 +1914,14 @@ describe("graph planning workflows", () => {
       const harness = start({
         selections: { main: selectionOf() },
         staged: { main: { dir: "", remote: false } },
-        compiled: { main: [{ id: "res-a" } as CanvasGraphResource] }
+        compiled: {
+          main: [
+            {
+              id: "res-a",
+              type: "Radius.Data/redisCaches"
+            } as CanvasGraphResource
+          ]
+        }
       });
       harness.recipes.push({
         resourceType: "Radius.Data/redisCaches",
@@ -1926,6 +1938,15 @@ describe("graph planning workflows", () => {
       expect(harness.state.plannedProvider).toBe("azure");
       expect(harness.state.plannedBranch).toBe("main");
       expect(harness.recipePackCalls).toEqual(["azure"]);
+      // A plugin's cloud has its recipe pack in the app's own repository.
+      expect(harness.plannedApps).toEqual([
+        {
+          state: harness.state,
+          repo: "octo/app",
+          branch: "main",
+          resourceTypes: ["Radius.Data/redisCaches"]
+        }
+      ]);
       expect(harness.branchCommits).toEqual(["main"]);
     });
 

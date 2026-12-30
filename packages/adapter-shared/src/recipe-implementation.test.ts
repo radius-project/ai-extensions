@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { resolveRecipeImplementation } from "./recipe-implementation.js";
+import {
+  readRecipeTemplate,
+  resolveRecipeImplementation
+} from "./recipe-implementation.js";
 
 const commit = "0123456789abcdef0123456789abcdef01234567";
 const source = `ghcr.io/radius-project/kube-recipes/rabbitmq:${commit}`;
@@ -634,5 +637,87 @@ describe("resolveRecipeImplementation", () => {
     expect(result).toMatchObject({ status: "unavailable" });
     expect(JSON.stringify(result)).not.toContain("secret");
     expect(JSON.stringify(result)).not.toContain("sensitive");
+  });
+});
+
+describe("readRecipeTemplate", () => {
+  it.each([
+    [
+      "ghcr.io/contoso/recipes/queue:1.0.0",
+      {},
+      "https://ghcr.io/v2/contoso/recipes/queue/manifests/1.0.0"
+    ],
+    [
+      "registry.contoso.example:8443/recipes/queue:1.0.0",
+      {},
+      "https://registry.contoso.example:8443/v2/recipes/queue/manifests/1.0.0"
+    ],
+    [
+      "localhost:5000/recipes/queue:1.0.0",
+      { plainHttp: true },
+      "http://localhost:5000/v2/recipes/queue/manifests/1.0.0"
+    ]
+  ])("reads %s", async (recipe, options, manifestUrl) => {
+    const { fetchImpl } = fixture();
+    expect(await readRecipeTemplate(recipe, { ...options, fetchImpl })).toEqual(
+      template
+    );
+    const urls = fetchImpl.mock.calls.map(([url]) => String(url));
+    expect(urls).toContain(manifestUrl);
+    // Only GHCR gets a token, and it is an anonymous one.
+    expect(urls.some((url) => url.includes("/token?"))).toBe(
+      recipe.startsWith("ghcr.io/")
+    );
+  });
+
+  it("checks a source by digest", async () => {
+    const { fetchImpl, manifest } = fixture();
+    const repository = "registry.contoso.example/recipes/queue";
+    const digest = sha(JSON.stringify(manifest));
+    expect(
+      await readRecipeTemplate(`${repository}@${digest}`, { fetchImpl })
+    ).toEqual(template);
+    await expect(
+      readRecipeTemplate(`${repository}@${sha("other")}`, { fetchImpl })
+    ).rejects.toThrow("digest does not match");
+  });
+
+  it.each([
+    ["recipes", {}, "isn't a registry address"],
+    ["registry.contoso.example/recipes/queue", {}, "isn't a registry address"],
+    ["https://contoso.example/queue:1", {}, "isn't a registry address"],
+    ["contoso.example/../queue:1", {}, "isn't a registry address"],
+    ["user@contoso.example/queue:1", {}, "isn't a registry address"],
+    ["10.0.0.5:5000/queue:1", { plainHttp: true }, "on this machine"],
+    [
+      "localhost.contoso.example/queue:1",
+      { plainHttp: true },
+      "on this machine"
+    ]
+  ])("refuses %s before any request", async (recipe, options, reason) => {
+    const { fetchImpl } = fixture();
+    await expect(
+      readRecipeTemplate(recipe, { ...options, fetchImpl })
+    ).rejects.toThrow(reason);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("doesn't follow a redirect from an unknown registry", async () => {
+    const { fetchImpl, layer } = fixture();
+    const read = fetchImpl.getMockImplementation();
+    fetchImpl.mockImplementation(async (url, init) =>
+      String(url).endsWith(layer.digest) ?
+        new Response(null, {
+          status: 307,
+          headers: { location: "http://169.254.169.254/" }
+        })
+      : read!(url, init)
+    );
+    await expect(
+      readRecipeTemplate("registry.contoso.example/recipes/queue:1", {
+        fetchImpl
+      })
+    ).rejects.toThrow("HTTP 307");
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
 });

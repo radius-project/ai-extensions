@@ -193,6 +193,7 @@ describe("environment records and markup", () => {
     ["unverified", "Unverified"],
     ["deleting", "Deleting…"],
     ["unknown", "Available"],
+    ["plan-only", "Plan only"],
     ["mystery", "Pending"]
   ])("renders %s as text without a colored circle", (status, label) => {
     expect(environmentStatusMarkup(status)).toBe(label);

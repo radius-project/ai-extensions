@@ -12,7 +12,9 @@
 
 export { redactCredentials } from "./credential-redaction.js";
 export {
+  isPluginCloudName,
   parsePluginCloud,
+  pluginCloudOf,
   PLUGIN_CLOUDS_DIR,
   type PluginCloud,
   type PluginCloudField,
@@ -302,6 +304,9 @@ export {
   fetchBicepFromRepo,
   fetchBicepSelectionFromRepo,
   fetchRecipePack,
+  fetchPluginRecipePack,
+  pluginRecipePackPath,
+  type RecipeTemplateReader,
   resolveRecipeOutputs
 } from "./modeling/index.js";
 export type { ConcreteResource, RecipePackEntry } from "./modeling/index.js";

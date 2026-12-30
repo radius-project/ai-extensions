@@ -24,9 +24,11 @@ import {
   createDeploymentObservationBindings,
   createGraphSourceBindings,
   createRadiusEnvironmentWorkflowDeletion,
+  readRecipeTemplate,
   readWorkspaceFile,
   type DeploymentRuntime
 } from "@radius-project/adapter-shared";
+import { createPlannedRecipeReader } from "./server/services/planned-recipes.js";
 import { createDeploymentViews } from "./server/services/deployment-views.js";
 import { createCanvasGraphSources } from "./server/graph-sources.js";
 import { createDeploymentAbandonmentViewService } from "./server/services/deployment-abandonment-view.js";
@@ -2315,7 +2317,15 @@ export function createProductionCanvasServerRuntime(
       addGraphProgress,
       beginPlannedGraphRequest,
       isCurrentPlannedGraphRequest,
-      fetchRecipePack: (provider) => fetchRecipePack(github, provider),
+      fetchRecipePack: createPlannedRecipeReader({
+        fetchKnownPack: (provider) => fetchRecipePack(github, provider),
+        readFile: (app, path) =>
+          accessForSelection(app, app.repo, app.branch).github.getContent(
+            `/repos/${app.repo}/contents/${path}?ref=${encodeURIComponent(app.branch)}`
+          ),
+        readTemplate: readRecipeTemplate,
+        report: (message) => console.error(message)
+      }),
       resolveRecipeOutputs: (resources, recipes, provider) =>
         resolveRecipeOutputs(github, resources, recipes, provider),
       computeGraphDiff: (baseResources, headResources) =>

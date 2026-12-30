@@ -2337,7 +2337,8 @@ describe("deployed pane state", () => {
     ["", false],
     ["pending", false],
     ["failed", false],
-    ["deleting", false]
+    ["deleting", false],
+    ["plan-only", false]
   ])("treats %s as deployable=%s", (status, allowed) => {
     expect(environmentAllowsDeploy(status)).toBe(allowed);
   });
@@ -2357,6 +2358,11 @@ describe("deployed pane state", () => {
       "deleting",
       'Environment "dev" is being deleted, so it cannot be deployed to. Wait for the deletion to finish.',
       "is being deleted"
+    ],
+    [
+      "plan-only",
+      'Radius Canvas can plan for the cloud of environment "dev", but can\'t deploy to it yet.',
+      "is on a cloud the Canvas can only plan for"
     ],
     [
       "",
@@ -2499,6 +2505,13 @@ describe("deployed pane state", () => {
         status: "deleting"
       })
     ).toBe("dev (being deleted…)");
+    expect(
+      environmentOptionLabel({
+        name: "dev",
+        provider: "fabrikam",
+        status: "plan-only"
+      })
+    ).toBe("dev (plan only)");
     // A missing status is genuinely unknown, not evidence of an in-flight
     // creation, so it must not claim the environment is being created.
     expect(environmentOptionLabel({ name: "dev", provider: "azure" })).toBe(
