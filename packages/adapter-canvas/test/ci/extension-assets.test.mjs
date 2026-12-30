@@ -211,10 +211,13 @@ describe(".github/extension release assets", () => {
       "delete-environment-aws.yml",
       "delete-environment-azure.yml",
       "delete-environment-gcp.yml",
+      "delete-environment-plugin.yml",
       "delete-gcp.yml",
+      "delete-plugin.yml",
       "run-rad-commands-aws.yml",
       "run-rad-commands-azure.yml",
-      "run-rad-commands-gcp.yml"
+      "run-rad-commands-gcp.yml",
+      "run-rad-commands-plugin.yml"
     ]);
     for (const { file, job, step } of callers) {
       // Environment-delete jobs bind the environment without a deployment
@@ -225,16 +228,18 @@ describe(".github/extension release assets", () => {
         : job.environment?.name;
       expect(environment, file).toBe("${{ inputs.environment }}");
       // AWS workflows fall back to the AWS-only edge default the extension
-      // fills in; Azure workflows use the shared release default. GCP
-      // workflows install the prototype build the repository pins instead.
+      // fills in; Azure workflows use the shared release default. GCP and
+      // plugin cloud workflows install the prototype build the repository pins instead.
       expect(step.with?.["release-override"], file).toBe(
         file.includes("aws") ?
           "${{ vars.RADIUS_RELEASE_OVERRIDE || '{{AWS_RADIUS_RELEASE_OVERRIDE}}' }}"
-        : file.includes("gcp") ? undefined
+        : /gcp|plugin/u.test(file) ? undefined
         : "${{ vars.RADIUS_RELEASE_OVERRIDE }}"
       );
       expect(step.with?.prototype, file).toBe(
-        file.includes("gcp") ? "${{ vars.RADIUS_GCP_PROTOTYPE }}" : undefined
+        file.includes("gcp") ? "${{ vars.RADIUS_GCP_PROTOTYPE }}"
+        : file.includes("plugin") ? "${{ vars.RADIUS_CLOUD_PROTOTYPE }}"
+        : undefined
       );
       // Only AWS workflows may install edge; Azure leaves the input unset.
       expect(step.with?.["allow-edge"], file).toBe(
@@ -331,7 +336,7 @@ describe(".github/extension release assets", () => {
       });
     });
 
-    expect(callers).toHaveLength(9);
+    expect(callers).toHaveLength(12);
     for (const caller of callers) {
       const aws = caller.file.includes("aws");
       // Only the AWS deploy sends write-only values. A delete must not need

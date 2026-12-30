@@ -78,6 +78,8 @@ export interface EnvironmentsDependencies extends VerificationStatusDependencies
   awsEnabled: boolean;
   // The GCP switch. Off, GCP environments are not deleted.
   gcpEnabled?: boolean;
+  // The same for the clouds that Radius plugins add.
+  pluginCloudsEnabled?: boolean;
   // --- shared ---
   errorMessage(error: unknown): string;
   // `list-environments` reports genuine listing failures to the browser, which

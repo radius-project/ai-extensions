@@ -7,41 +7,49 @@ import {
   DELETE_ENV_AZURE_FILE,
   DELETE_ENV_DISPATCHER_FILE,
   DELETE_ENV_GCP_FILE,
+  DELETE_ENV_PLUGIN_FILE,
   DELETE_GCP_FILE,
+  DELETE_PLUGIN_FILE,
   generateDeleteWorkflow,
   stripAwsDispatcherJob,
-  stripGcpDispatcherJob
+  stripGcpDispatcherJob,
+  stripPluginDispatcherJob
 } from "@radius-project/core";
 import { parse } from "yaml";
 
 export function deleteApplicationWorkflowFiles(
   includeAws: boolean,
-  includeGcp = false
+  includeGcp = false,
+  includePlugins = false
 ): string[] {
   return [
     DELETE_APP_DISPATCHER_FILE,
     DELETE_AZURE_FILE,
     ...(includeAws ? [DELETE_AWS_FILE] : []),
-    ...(includeGcp ? [DELETE_GCP_FILE] : [])
+    ...(includeGcp ? [DELETE_GCP_FILE] : []),
+    ...(includePlugins ? [DELETE_PLUGIN_FILE] : [])
   ];
 }
 
 export function deleteEnvironmentWorkflowFiles(
   includeAws: boolean,
-  includeGcp = false
+  includeGcp = false,
+  includePlugins = false
 ): string[] {
   return [
     DELETE_ENV_DISPATCHER_FILE,
     DELETE_ENV_AZURE_FILE,
     ...(includeAws ? [DELETE_ENV_AWS_FILE] : []),
-    ...(includeGcp ? [DELETE_ENV_GCP_FILE] : [])
+    ...(includeGcp ? [DELETE_ENV_GCP_FILE] : []),
+    ...(includePlugins ? [DELETE_ENV_PLUGIN_FILE] : [])
   ];
 }
 
-// Without the GCP switch, the dispatchers have no `gcp:` job, so nothing calls
-// a GCP provider workflow.
-function withoutGcpDeleteJobs(
-  workflows: Readonly<Record<string, string>>
+// Without the GCP or plugin cloud switch, the dispatchers don't have that job,
+// so nothing calls its provider workflow.
+function withoutDeleteJobs(
+  workflows: Readonly<Record<string, string>>,
+  strip: (yaml: string) => string
 ): Record<string, string> {
   const result: Record<string, string> = {};
   for (const [file, content] of Object.entries(workflows)) {
@@ -50,7 +58,7 @@ function withoutGcpDeleteJobs(
         file === DELETE_APP_DISPATCHER_FILE ||
         file === DELETE_ENV_DISPATCHER_FILE
       ) ?
-        stripGcpDispatcherJob(content)
+        strip(content)
       : content;
   }
   return result;
@@ -82,15 +90,18 @@ export async function renderDeleteWorkflowBundle(
   includeAws: boolean,
   sourceRevision: string,
   fetchTemplate: (file: string, revision: string) => Promise<string>,
-  includeGcp = false
+  includeGcp = false,
+  includePlugins = false
 ): Promise<Record<string, string>> {
   const applicationFiles = deleteApplicationWorkflowFiles(
     includeAws,
-    includeGcp
+    includeGcp,
+    includePlugins
   );
   const environmentFiles = deleteEnvironmentWorkflowFiles(
     includeAws,
-    includeGcp
+    includeGcp,
+    includePlugins
   );
   const files = [...applicationFiles, ...environmentFiles];
   const templates = Object.fromEntries(
@@ -111,7 +122,12 @@ export async function renderDeleteWorkflowBundle(
     sourceRevision
   );
   const withAws = includeAws ? rendered : azureOnlyDeleteWorkflows(rendered);
-  const generated = includeGcp ? withAws : withoutGcpDeleteJobs(withAws);
+  const withGcp =
+    includeGcp ? withAws : withoutDeleteJobs(withAws, stripGcpDispatcherJob);
+  const generated =
+    includePlugins ? withGcp : (
+      withoutDeleteJobs(withGcp, stripPluginDispatcherJob)
+    );
   for (const [file, workflow] of Object.entries(generated)) {
     const providers =
       file === DELETE_APP_DISPATCHER_FILE ? applicationFiles.slice(1)

@@ -1,4 +1,6 @@
 import { GCP_OFF, type GcpSwitch } from "../gcp-switch.js";
+import { PLUGIN_CLOUDS_OFF, type PluginCloudSource } from "../plugin-clouds.js";
+import { createPluginCloudSecrets } from "../server/services/plugin-cloud-secrets.js";
 import { workflowTempFile } from "@radius-project/adapter-shared";
 import { randomBytes } from "node:crypto";
 import { unlinkSync, writeFileSync } from "node:fs";
@@ -172,6 +174,7 @@ export interface ProductionEnvironmentBindingOptions {
   awsEnabled: boolean;
   // Off unless the composition root turns GCP on.
   gcp?: GcpSwitch;
+  pluginClouds?: PluginCloudSource;
   cliExec?: typeof cliExec;
   environmentOperationRunner?: EnvironmentOperationRunner;
   invalidateEnvironmentListing(repo: string): void;
@@ -185,6 +188,7 @@ export function createProductionEnvironmentBinding(
     accountContext,
     awsEnabled,
     gcp = GCP_OFF,
+    pluginClouds = PLUGIN_CLOUDS_OFF,
     invalidateEnvironmentListing,
     cliExec: cliExecPort = cliExec
   } = options;
@@ -208,7 +212,12 @@ export function createProductionEnvironmentBinding(
       > | null)
     | undefined;
   const githubAccountCoordinator = accountContext.coordinator;
-  const templates = workflowTemplates(awsEnabled, gcp.enabled);
+  const templates = workflowTemplates(
+    awsEnabled,
+    gcp.enabled,
+    pluginClouds.enabled
+  );
+  const pluginCloudSecrets = createPluginCloudSecrets();
   const awsEnvironmentAccess =
     createAwsEnvironmentAccess<EnvironmentOperationRecord>({
       runAws: runAwsCli,
@@ -459,6 +468,7 @@ export function createProductionEnvironmentBinding(
     azureCredential: () => cloudCredential(sharedCredentials.azure),
     awsCredential: () => cloudCredential(sharedCredentials.aws),
     optionalString,
+    pluginCloudSecrets,
     generateVerifyWorkflow: (environment, provider, setupPushOperationMarker) =>
       generateVerifyWorkflow(environment, provider, undefined, {
         setupPushOperationMarker
@@ -516,6 +526,8 @@ export function createProductionEnvironmentBinding(
     {
       awsEnabled,
       gcp,
+      pluginClouds,
+      pluginCloudSecrets,
       isValidRepoSlug,
       isResourceGroupName,
       isAksClusterName,

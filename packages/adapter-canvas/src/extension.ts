@@ -39,6 +39,7 @@ import { createRadiusCliVersionReader } from "./radius-cli-version.js";
 import { graphSourceOptions } from "./graph-source-options.js";
 import { readAwsSwitch } from "./aws-switch.js";
 import { readGcpSwitch } from "./gcp-switch.js";
+import { pluginCloudSourceFromSwitch } from "./plugin-clouds.js";
 import {
   github,
   cliExec,
@@ -140,6 +141,7 @@ const accountContext = createProductionGitHubAccountContext();
 const ghCommandPresentation = resolveGhCommandPresentation();
 const awsEnabled = readAwsSwitch(process.env);
 const gcp = readGcpSwitch(process.env);
+const pluginClouds = pluginCloudSourceFromSwitch(process.env);
 const applicationDeleteRecovery = createProductionApplicationDeleteRecovery();
 const reserveDeploymentMutation = bindDeploymentMutationReservation({
   recovery: applicationDeleteRecovery,
@@ -150,6 +152,7 @@ const reserveDeploymentMutation = bindDeploymentMutationReservation({
 const deploymentRuntime = createProductionDeploymentRuntime({
   awsEnabled,
   gcpEnabled: gcp.enabled,
+  pluginCloudsEnabled: pluginClouds.enabled,
   reserveMutation: reserveDeploymentMutation
 });
 const graphSources = createGraphSourceBindings(graphSourceOptions(cliExec));
@@ -191,6 +194,7 @@ const environment = createProductionEnvironmentBinding({
   accountContext,
   awsEnabled,
   gcp,
+  pluginClouds,
   invalidateEnvironmentListing: invalidateEnvironmentListCache
 });
 const {
@@ -208,7 +212,8 @@ const {
   applicationDeleteRecovery,
   reserveDeploymentMutation,
   awsEnabled,
-  gcp
+  gcp,
+  pluginClouds
 });
 const dependencies: RadiusExtensionDependencies = {
   logError: (message) => console.error(message),

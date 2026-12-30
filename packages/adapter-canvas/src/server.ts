@@ -127,7 +127,7 @@ import {
 import { createAwsTrustRepairService } from "./server/services/aws-trust-repair.js";
 import { requireCurrentAwsWorkflows } from "./server/services/aws-workflow-compatibility.js";
 import { appParams } from "./bicep.js";
-import { readPluginClouds } from "./plugin-clouds.js";
+import { PLUGIN_CLOUDS_OFF, type PluginCloudSource } from "./plugin-clouds.js";
 import {
   commitWorkspaceBranchResolution,
   createWorkspaceGitHub,
@@ -694,6 +694,7 @@ const workflowSyncState = new Map<string, number>();
 function kickoffWorkflowSync(
   includeAws: boolean,
   includeGcp: boolean,
+  includePlugins: boolean,
   repo: string,
   managedEnvironments: ManagedEnvironment[],
   workingBranch: string
@@ -709,6 +710,7 @@ function kickoffWorkflowSync(
     workingBranch: workingBranch || "",
     includeAws,
     includeGcp,
+    includePlugins,
     log: (m) => console.error(`[radius workflow-sync] ${repo}: ${m}`)
   })
     .then((r) => {
@@ -744,6 +746,7 @@ function kickoffWorkflowSync(
 async function ensureWorkflowsCurrent(
   includeAws: boolean,
   includeGcp: boolean,
+  includePlugins: boolean,
   repo: string,
   environment: string,
   provider: string,
@@ -775,6 +778,7 @@ async function ensureWorkflowsCurrent(
         create: true,
         includeAws,
         includeGcp,
+        includePlugins,
         log: (m) => console.error(`[radius workflow-presync] ${repo}: ${m}`)
       }
     );
@@ -807,11 +811,13 @@ async function ensureWorkflowsCurrent(
           createEnvironmentProviderReader(runCommand)(repo, environment),
         defaultBranch: () => getDefaultBranch(repo),
         templates: async () => ({
-          ...(await workflowTemplates(true, includeGcp).deploy(
+          ...(await workflowTemplates(true, includeGcp, includePlugins).deploy(
             environment,
             ".radius/app.bicep"
           )),
-          ...(await workflowTemplates(true, includeGcp).delete(environment))
+          ...(await workflowTemplates(true, includeGcp, includePlugins).delete(
+            environment
+          ))
         }),
         readFile: (path, branch) => fetchFileFromRepo(repo, path, branch),
         errorMessage
@@ -1515,17 +1521,27 @@ export type EnvironmentDeletionCoordinatorPorts = Omit<
 function productionEnvironmentDeletionPorts(
   includeAws: boolean,
   awsEnvironmentAccess: AwsEnvironmentAccess<EnvironmentOperationRecord>,
-  includeGcp: boolean
+  includeGcp: boolean,
+  includePlugins: boolean
 ): EnvironmentDeletionCoordinatorPorts {
   return {
     deleteRadiusEnvironment: createRadiusEnvironmentWorkflowDeletion({
-      workflowFiles: deleteEnvironmentWorkflowFiles(includeAws, includeGcp),
+      workflowFiles: deleteEnvironmentWorkflowFiles(
+        includeAws,
+        includeGcp,
+        includePlugins
+      ),
       ensureWorkflowsCurrent: ensureWorkflowsCurrent.bind(
         undefined,
         includeAws,
-        includeGcp
+        includeGcp,
+        includePlugins
       ),
-      generateDeleteWorkflow: workflowTemplates(includeAws, includeGcp).delete,
+      generateDeleteWorkflow: workflowTemplates(
+        includeAws,
+        includeGcp,
+        includePlugins
+      ).delete,
       getDefaultBranch,
       fetchFileFromRepo,
       runGh: runGhForDeploy,
@@ -1646,6 +1662,7 @@ export function createInstanceRequestCoordinator(
   dependencies: {
     awsEnabled: boolean;
     gcpEnabled?: boolean;
+    pluginClouds?: PluginCloudSource;
     executionOwner: EnvironmentExecutionOwner;
     createExecution: ProductionEnvironmentBinding["createExecution"];
     operationControl: OperationControlService;
@@ -1654,6 +1671,7 @@ export function createInstanceRequestCoordinator(
 ) {
   const { awsEnabled } = dependencies;
   const gcpEnabled = dependencies.gcpEnabled === true;
+  const pluginClouds = dependencies.pluginClouds ?? PLUGIN_CLOUDS_OFF;
   if (typeof awsEnabled !== "boolean")
     throw new Error("Missing request coordinator dependency: awsEnabled");
   if (typeof dependencies.operationControl !== "function") {
@@ -1766,7 +1784,7 @@ export function createInstanceRequestCoordinator(
     if (page === "credentials" || page === "environment") {
       state.activeSubtab =
         page === "credentials" ? "credentials" : "environments";
-      state.pluginClouds = await readPluginClouds(state.workspacePath);
+      state.pluginClouds = await pluginClouds.read();
     }
     state.awsEnabled = awsEnabled;
     state.gcpEnabled = gcpEnabled;
@@ -1858,6 +1876,7 @@ export interface ProductionCanvasServerRuntimeOptions {
   awsEnabled: boolean;
   // The GCP switch, off unless the composition root turns GCP on.
   gcp?: GcpSwitch;
+  pluginClouds?: PluginCloudSource;
   serverDependencies?: Pick<
     CanvasServerDependencyOverrides,
     | "createHttpServer"
@@ -1914,6 +1933,7 @@ export function createProductionCanvasServerRuntime(
     serverDependencies,
     awsEnabled,
     gcp = GCP_OFF,
+    pluginClouds = PLUGIN_CLOUDS_OFF,
     cliExec: cliExecPort = cliExec,
     buildGraphViaRad: buildGraphPort = buildGraphViaRad
   } = options;
@@ -1949,6 +1969,7 @@ export function createProductionCanvasServerRuntime(
     runAws: (args) => runCliCommand("aws", args, 15000),
     runGcloud: (args) => runCliCommand("gcloud", args, 30000),
     gcp,
+    pluginClouds,
     listCredentialProfiles,
     saveCredentialProfile,
     deleteCredentialProfile,
@@ -2156,6 +2177,8 @@ export function createProductionCanvasServerRuntime(
       resolveDeploymentWith: (execute, redact) =>
         deploymentLookupFor(execute, redact).resolveEnvDeployment,
       awsEnabled,
+      gcpEnabled: gcp.enabled,
+      pluginCloudsEnabled: pluginClouds.enabled,
       now: Date.now,
       id: randomUUID,
       sleep: sleepMs,
@@ -2319,9 +2342,10 @@ export function createProductionCanvasServerRuntime(
       isCurrentPlannedGraphRequest,
       fetchRecipePack: createPlannedRecipeReader({
         fetchKnownPack: (provider) => fetchRecipePack(github, provider),
-        readFile: (app, path) =>
-          accessForSelection(app, app.repo, app.branch).github.getContent(
-            `/repos/${app.repo}/contents/${path}?ref=${encodeURIComponent(app.branch)}`
+        findCloud: (name) => pluginClouds.find(name),
+        readPack: ({ repository, path, commit }) =>
+          github.getContent(
+            `/repos/${repository}/contents/${path}?ref=${commit}`
           ),
         readTemplate: readRecipeTemplate,
         report: (message) => console.error(message)
@@ -2409,6 +2433,7 @@ export function createProductionCanvasServerRuntime(
   const environmentsDependencies: EnvironmentsDependencies = {
     awsEnabled,
     gcpEnabled: gcp.enabled,
+    pluginCloudsEnabled: pluginClouds.enabled,
     ...verificationStatusDependencies,
     repoMatchesWorkspace,
     readInstanceEntry: (instanceId) => canvasServer.instances.get(instanceId),
@@ -2460,7 +2485,8 @@ export function createProductionCanvasServerRuntime(
     kickoffWorkflowSync: kickoffWorkflowSync.bind(
       undefined,
       awsEnabled,
-      gcp.enabled
+      gcp.enabled,
+      pluginClouds.enabled
     ),
     now: () => Date.now(),
     findWorkflowRun: (
@@ -2543,13 +2569,15 @@ export function createProductionCanvasServerRuntime(
                 productionEnvironmentDeletionPorts(
                   awsEnabled,
                   awsEnvironmentAccess,
-                  gcp.enabled
+                  gcp.enabled,
+                  pluginClouds.enabled
                 ),
               options.reserveDeploymentMutation
             ),
             {
               awsEnabled,
               gcpEnabled: gcp.enabled,
+              pluginClouds,
               executionOwner,
               createExecution: environment.createExecution,
               operationControl: (input, publish) =>

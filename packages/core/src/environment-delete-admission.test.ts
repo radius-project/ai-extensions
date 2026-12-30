@@ -207,4 +207,28 @@ describe("environment delete admission", () => {
       );
     }
   );
+
+  it.each([
+    ["fabrikam", true, true],
+    ["fabrikam", false, false],
+    ["", true, false]
+  ])(
+    "admits the plugin cloud %j with plugin clouds enabled=%s: %s",
+    async (provider, pluginCloudsEnabled, admitted) => {
+      const dependencies = ports();
+      dependencies.discoverEnvironmentTarget.mockResolvedValue({
+        ...target,
+        provider
+      });
+      expect(
+        await admitEnvironmentDelete(
+          { ...input, pluginCloudsEnabled },
+          dependencies
+        )
+      ).toMatchObject({
+        kind: admitted ? "admitted" : "provider-unsupported",
+        provider
+      });
+    }
+  );
 });

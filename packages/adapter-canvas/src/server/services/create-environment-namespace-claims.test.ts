@@ -115,6 +115,31 @@ describe("reading a namespace claim from an environment's variables", () => {
     });
   });
 
+  it("names a plugin cloud's cluster by its address", () => {
+    const variables = {
+      RADIUS_MANAGED: "true",
+      RADIUS_CLOUD: "fabrikam",
+      KUBERNETES_NAMESPACE: "shop"
+    };
+    expect(claimantFromVariables("dev", variables)).toEqual({
+      kind: "indeterminate",
+      missing: "its cluster"
+    });
+    expect(
+      claimantFromVariables("dev", {
+        ...variables,
+        RADIUS_CLOUD_CLUSTER: "apps.fabrikam.example:6443"
+      })
+    ).toMatchObject({
+      kind: "claim",
+      claimant: {
+        provider: "fabrikam",
+        cluster: "apps.fabrikam.example:6443",
+        namespace: "shop"
+      }
+    });
+  });
+
   it("reads a GCP claim keyed on the cluster the runner reaches", () => {
     const variables = {
       RADIUS_MANAGED: "true",

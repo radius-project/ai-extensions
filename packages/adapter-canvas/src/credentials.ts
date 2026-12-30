@@ -8,6 +8,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isPluginCloudName } from "@radius-project/core";
 import { resolvePluginRoot } from "./plugin-root.js";
 
 export interface CredentialProfile {
@@ -25,6 +26,9 @@ export interface CredentialProfile {
   roleArn?: unknown;
   projectId?: unknown;
   projectNumber?: unknown;
+  // Plugin clouds only: where resources go and how to sign in, never a key.
+  scope?: unknown;
+  credential?: unknown;
   updatedAt?: unknown;
 }
 
@@ -41,6 +45,8 @@ export interface CredentialProfileInput {
   roleArn?: string;
   projectId?: string;
   projectNumber?: string;
+  scope?: Readonly<Record<string, string>>;
+  credential?: string;
 }
 
 export interface CloudCredential {
@@ -138,7 +144,11 @@ export function saveCredentialProfile(
   const entry: CredentialProfile = {
     name,
     provider:
-      profile.provider === "aws" || profile.provider === "gcp" ?
+      (
+        profile.provider === "aws" ||
+        profile.provider === "gcp" ||
+        (profile.scope && isPluginCloudName(profile.provider ?? ""))
+      ) ?
         profile.provider
       : "azure",
     status: "verified",
@@ -152,6 +162,9 @@ export function saveCredentialProfile(
     roleArn: profile.roleArn || "",
     projectId: profile.projectId || "",
     projectNumber: profile.projectNumber || "",
+    ...(profile.scope ?
+      { scope: profile.scope, credential: profile.credential || "" }
+    : {}),
     updatedAt: new Date().toISOString()
   };
   const idx = list.findIndex(

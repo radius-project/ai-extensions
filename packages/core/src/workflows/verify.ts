@@ -9,6 +9,8 @@ import { assertNoUnresolvedPlaceholders, fillTemplate } from "./template.js";
 export const VERIFY_AZURE_FILE = "verify-azure.yml";
 export const VERIFY_AWS_FILE = "verify-aws.yml";
 export const VERIFY_GCP_FILE = "verify-gcp.yml";
+// Every cloud that a Radius plugin adds shares this one.
+export const VERIFY_PLUGIN_FILE = "verify-plugin.yml";
 
 const VERIFY_FILE_BY_PLATFORM: Record<ComputePlatform["id"], string> = {
   azure: VERIFY_AZURE_FILE,
@@ -35,7 +37,7 @@ export function verifyTemplateFile(platform: ComputePlatform): string {
  */
 export function generateVerifyWorkflow(
   env: string,
-  platform: ComputePlatform,
+  platform: { readonly id: string },
   template: string
 ): string {
   if (!template || !template.trim()) {

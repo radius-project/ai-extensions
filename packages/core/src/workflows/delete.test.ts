@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { parse as parseYaml } from "yaml";
 import {
+  approvedDeleteProvider,
+  deleteApplicationProviderFile,
   DELETE_APP_DISPATCHER_FILE,
   DELETE_AWS_FILE,
   DELETE_AZURE_FILE,
@@ -305,5 +307,16 @@ describe("generateDeleteWorkflow", () => {
     generateDeleteWorkflow("prod", templates);
 
     expect(JSON.stringify(templates)).toBe(snapshot);
+  });
+});
+
+describe("application delete providers", () => {
+  it.each([
+    ["azure", "delete-azure.yml", "azure"],
+    ["gcp", "delete-gcp.yml", "gcp"],
+    ["fabrikam", "delete-plugin.yml", "plugin-fabrikam"]
+  ])("deletes from %s with %s, approved as %s", (provider, file, approved) => {
+    expect(deleteApplicationProviderFile(provider)).toBe(file);
+    expect(approvedDeleteProvider(provider)).toBe(approved);
   });
 });

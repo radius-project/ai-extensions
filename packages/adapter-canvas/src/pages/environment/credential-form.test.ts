@@ -125,7 +125,7 @@ describe("credentialFormMarkup", () => {
     const markup = (cloud: PluginCloud, problems: string[] = []) =>
       credentialFormMarkup(false, false, { clouds: [cloud], problems });
 
-    it("offers the cloud and asks for what its plugin lists", () => {
+    it("offers the cloud, and asks where resources go and how to sign in", () => {
       const html = markup(fabrikam());
       expect(html).toContain('<option value="fabrikam">Fabrikam</option>');
       expect(html).toContain('id="cred-panel-plugin-fabrikam"');
@@ -138,60 +138,16 @@ describe("credentialFormMarkup", () => {
       expect(html).toContain(
         '<label for="plugin-fabrikam-regions">Region</label>'
       );
-      expect(html).toMatch(
-        /<input id="plugin-fabrikam-apiKey-key"[^>]*type="password"/
-      );
-      expect(html).toContain("sends in the X-Fabrikam-Key header.");
-      expect(html).not.toContain("data-plugin-cloud-sign-in-choice");
+      expect(html).toContain('<option value="apiKey">API key</option>');
       expect(unlabelledTextInputIds(html)).toEqual([]);
+      expect(unlabelledSelectIds(html)).toEqual([]);
     });
 
-    it("asks which way to sign in when there are several", () => {
-      const html = markup(
-        fabrikam({
-          signIns: [
-            {
-              kind: "serviceAccountKey",
-              label: "Service account key",
-              description: "A JSON file.",
-              fields: [
-                {
-                  name: "key",
-                  label: "Key",
-                  jsonDocument: true,
-                  secret: true
-                }
-              ]
-            },
-            {
-              kind: "accessToken",
-              label: "Access token",
-              description: "",
-              fields: [
-                {
-                  name: "account",
-                  label: "Account",
-                  jsonDocument: false,
-                  secret: false
-                }
-              ]
-            }
-          ]
-        })
-      );
-      expect(html).toContain(
-        '<option value="accessToken">Access token</option>'
-      );
-      expect(html).toMatch(
-        /<textarea id="plugin-fabrikam-serviceAccountKey-key"[^>]*-webkit-text-security:disc;/
-      );
-      expect(html).toMatch(
-        /<input id="plugin-fabrikam-accessToken-account"[^>]*type="text"/
-      );
-      expect(html).toMatch(
-        /data-plugin-cloud-sign-in="accessToken" style="[^"]*display:none;"/
-      );
-      expect(unlabelledSelectIds(html)).toEqual([]);
+    it("never asks for the key, because a profile is saved on this computer", () => {
+      const html = markup(fabrikam());
+      expect(html).not.toContain('type="password"');
+      expect(html).not.toContain("data-plugin-cloud-field");
+      expect(html).toContain("this profile doesn't keep it");
     });
 
     it("escapes everything the plugin and its file say", () => {

@@ -1,4 +1,3 @@
-import type { CloudProvider } from "./platforms/types.js";
 import type { EnsuredGitHubEnvironment } from "./setup-github-environment.js";
 import type { SetupWorkflowCommandResult } from "./setup-workflow-contracts.js";
 import type { WorkflowFileCommitterPorts } from "./setup-workflow-committer.js";
@@ -39,8 +38,7 @@ export interface SetupPullRequestResult {
 }
 
 export type SetupVerificationSkipReason =
-  | { kind: "merge"; reason: string }
-  | { kind: "credentials"; provider: CloudProvider };
+  { kind: "merge"; reason: string } | { kind: "credentials"; provider: string };
 
 export type SetupEnvironmentFailure =
   | { kind: "repository-access" }
@@ -109,7 +107,7 @@ export type SetupEnvironmentEvent =
       detail: string;
     }
   | { kind: "verification-merge-skip"; reason: string }
-  | { kind: "verification-credentials-skip"; provider: CloudProvider }
+  | { kind: "verification-credentials-skip"; provider: string }
   | { kind: "verification-discovering"; ref: string }
   | {
       kind:
@@ -215,6 +213,11 @@ export interface SetupEnvironmentPorts extends SetupProviderCredentialPorts {
     name: string,
     beforeCreate: () => Promise<boolean>
   ): Promise<EnsuredGitHubEnvironment>;
+  // Plugin clouds only. Throws when the person must enter the values again.
+  writeEnvironmentSecrets(input: {
+    targetRepo: string;
+    envName: string;
+  }): Promise<void>;
   setCanonicalEnvironment(name: string): void;
   recordEnvironment(patch: {
     state: string;
@@ -355,7 +358,7 @@ export interface SetupEnvironmentPorts extends SetupProviderCredentialPorts {
     baseBranch: string | null;
   }): void;
   finishCredentialsIncomplete(input: {
-    provider: CloudProvider;
+    provider: string;
     pullRequestUrl: string | null;
   }): void;
   persistBestEffort(): Promise<unknown>;

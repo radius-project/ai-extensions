@@ -11,6 +11,8 @@ import {
   getPlatform,
   generatePortalUrl as coreGeneratePortalUrl,
   generateVerifyWorkflow as coreGenerateVerifyWorkflow,
+  isPluginCloudName,
+  VERIFY_PLUGIN_FILE,
   verifyTemplateFile,
   RADIUS_REF,
   RADIUS_WORKFLOW_REPO,
@@ -64,7 +66,8 @@ export function ensureDeployWorkflowsOnBranch(
   environment: string,
   log: (message: string) => void,
   onWorkflowWritten: (file: string) => void,
-  includeGcp = false
+  includeGcp = false,
+  includePlugins = false
 ): Promise<void> {
   const repository = createDeploymentRepository({
     execute: cliExec,
@@ -79,7 +82,8 @@ export function ensureDeployWorkflowsOnBranch(
       now: () => Date.now(),
       reportDiagnostic: (message) => console.error(message)
     },
-    includeGcp
+    includeGcp,
+    includePlugins
   ).ensureOnBranch(repo, branch, environment, log, onWorkflowWritten);
 }
 
@@ -88,7 +92,8 @@ export function verifyDeploymentWorkflowInputs(
   repo: string,
   branch: string,
   environment: string,
-  includeGcp = false
+  includeGcp = false,
+  includePlugins = false
 ): Promise<DeployWorkflowContract> {
   const repository = createDeploymentRepository({
     execute: cliExec,
@@ -103,7 +108,8 @@ export function verifyDeploymentWorkflowInputs(
       now: () => Date.now(),
       reportDiagnostic: (message) => console.error(message)
     },
-    includeGcp
+    includeGcp,
+    includePlugins
   ).verifyAppFileInput(repo, branch, environment);
 }
 
@@ -114,6 +120,8 @@ export interface ProviderWorkflowOptions {
   includeAws?: boolean;
   // The same for GCP, off unless the GCP switch is on.
   includeGcp?: boolean;
+  // The same for the clouds that Radius plugins add.
+  includePlugins?: boolean;
 }
 
 interface ManagedEnvironment {
@@ -228,16 +236,16 @@ export async function generateVerifyWorkflow(
   options: { setupPushOperationMarker?: string } = {}
 ): Promise<string> {
   const platform = getPlatform(provider);
-  if (!platform)
+  if (!platform && !isPluginCloudName(provider))
     throw new Error(
       `Unknown provider "${provider}". Supported providers: azure, aws, gcp.`
     );
   // Always use the upstream template from radius-project/ai-extensions; no fallback.
-  const fileName = verifyTemplateFile(platform);
+  const fileName = platform ? verifyTemplateFile(platform) : VERIFY_PLUGIN_FILE;
   if (!fileName)
     throw new Error(`No verify template for provider "${provider}".`);
   const upstream = await fetchRadiusTemplate(fileName, ref);
-  const rendered = coreGenerateVerifyWorkflow(env, platform, upstream);
+  const rendered = coreGenerateVerifyWorkflow(env, { id: provider }, upstream);
   const pushMarker = options.setupPushOperationMarker?.trim() || "";
   if (pushMarker && !/^  push:\s*$/mu.test(rendered)) {
     throw new Error(
@@ -402,7 +410,8 @@ export async function generateDeleteWorkflow(
     options.includeAws ?? false,
     sourceRevision,
     options.fetchTemplate ?? fetchRadiusTemplate,
-    options.includeGcp ?? false
+    options.includeGcp ?? false,
+    options.includePlugins ?? false
   );
 }
 
@@ -411,17 +420,26 @@ export interface WorkflowTemplates {
   delete(environment: string): Promise<Record<string, string>>;
 }
 
-// The deploy and delete templates one runtime commits, with its AWS and GCP
-// switches bound in.
+// The deploy and delete templates one runtime commits, with its AWS, GCP, and
+// plugin cloud switches bound in.
 export function workflowTemplates(
   includeAws: boolean,
-  includeGcp = false
+  includeGcp = false,
+  includePlugins = false
 ): WorkflowTemplates {
   return {
     deploy: (environment, appFile) =>
-      generateDeployWorkflow(environment, appFile, { includeAws, includeGcp }),
+      generateDeployWorkflow(environment, appFile, {
+        includeAws,
+        includeGcp,
+        includePlugins
+      }),
     delete: (environment) =>
-      generateDeleteWorkflow(environment, { includeAws, includeGcp })
+      generateDeleteWorkflow(environment, {
+        includeAws,
+        includeGcp,
+        includePlugins
+      })
   };
 }
 
@@ -532,9 +550,10 @@ export async function syncRepoWorkflows(
       (
         env.provider === "azure" ||
         env.provider === "aws" ||
-        (env.provider === "gcp" && opts.includeGcp)
+        (env.provider === "gcp" && opts.includeGcp) ||
+        (isPluginCloudName(env.provider ?? "") && opts.includePlugins)
       ) ?
-        [env.provider]
+        [env.provider ?? ""]
       : ["azure", "aws"];
     for (const provider of providers) {
       try {
@@ -557,7 +576,11 @@ export async function syncRepoWorkflows(
       const deploy = await generateDeployWorkflow(
         env.name,
         ".radius/app.bicep",
-        { includeAws: opts.includeAws, includeGcp: opts.includeGcp }
+        {
+          includeAws: opts.includeAws,
+          includeGcp: opts.includeGcp,
+          includePlugins: opts.includePlugins
+        }
       );
       for (const [file, content] of Object.entries(deploy))
         add(wf(file), content, null);
@@ -567,7 +590,8 @@ export async function syncRepoWorkflows(
     try {
       const del = await generateDeleteWorkflow(env.name, {
         includeAws: opts.includeAws,
-        includeGcp: opts.includeGcp
+        includeGcp: opts.includeGcp,
+        includePlugins: opts.includePlugins
       });
       for (const [file, content] of Object.entries(del))
         add(wf(file), content, null);
@@ -583,18 +607,27 @@ export async function syncRepoWorkflows(
   // dispatcher is only written once every provider it references is there.
   const includeAws = opts.includeAws ?? false;
   const includeGcp = opts.includeGcp ?? false;
+  const includePlugins = opts.includePlugins ?? false;
   const dispatcherProviders = new Map<string, string[]>([
     [
       DEPLOY_DISPATCHER_FILE,
-      deployWorkflowFiles(includeAws, includeGcp).slice(1)
+      deployWorkflowFiles(includeAws, includeGcp, includePlugins).slice(1)
     ],
     [
       DELETE_APP_DISPATCHER_FILE,
-      deleteApplicationWorkflowFiles(includeAws, includeGcp).slice(1)
+      deleteApplicationWorkflowFiles(
+        includeAws,
+        includeGcp,
+        includePlugins
+      ).slice(1)
     ],
     [
       DELETE_ENV_DISPATCHER_FILE,
-      deleteEnvironmentWorkflowFiles(includeAws, includeGcp).slice(1)
+      deleteEnvironmentWorkflowFiles(
+        includeAws,
+        includeGcp,
+        includePlugins
+      ).slice(1)
     ]
   ]);
   return synchronizeWorkflowCandidates(

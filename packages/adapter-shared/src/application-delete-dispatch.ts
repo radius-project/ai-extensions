@@ -76,6 +76,8 @@ export function applicationDeleteRunTitle(
 export async function dispatchApprovedApplicationDelete(input: {
   target: Target;
   identity: AdmittedApplicationDelete;
+  // What the dispatcher calls the provider, when that isn't its own name.
+  approvedProvider?: string;
   force: boolean;
   ref: string;
   workflowId: number;
@@ -167,7 +169,7 @@ export async function dispatchApprovedApplicationDelete(input: {
             environment,
             correlation_id: correlation,
             force,
-            approved_provider: identity.provider,
+            approved_provider: input.approvedProvider ?? identity.provider,
             approved_deployment_id: identity.deploymentId,
             approved_run_id: String(identity.runId),
             approved_run_attempt: String(identity.runAttempt),

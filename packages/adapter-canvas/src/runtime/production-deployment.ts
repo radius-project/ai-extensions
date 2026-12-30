@@ -14,6 +14,7 @@ import { createDeploymentDelivery } from "../server/services/deployment-delivery
 export function createProductionDeploymentRuntime(options: {
   awsEnabled: boolean;
   gcpEnabled?: boolean;
+  pluginCloudsEnabled?: boolean;
   reserveMutation: ProductionDeploymentPorts["reserveMutation"];
   delivery?: ProductionDeploymentPorts["delivery"];
 }) {
@@ -21,6 +22,7 @@ export function createProductionDeploymentRuntime(options: {
   const runtime = createSharedDeploymentRuntime({
     awsEnabled: options.awsEnabled,
     gcpEnabled: options.gcpEnabled === true,
+    pluginCloudsEnabled: options.pluginCloudsEnabled === true,
     reserveMutation: options.reserveMutation,
     execute: cliExec,
     ghCommandPresentation: resolveGhCommandPresentation(),

@@ -8,10 +8,13 @@
 // name each provider always writes keeps them in lockstep.
 //
 // Each platform names its marker (ComputePlatform.credentialMarker), and the
-// platforms are checked in registry order.
-import { PLATFORMS, type CloudProvider } from "./platforms/index.js";
+// platforms are checked in registry order. A cloud that a Radius plugin adds
+// has one marker for all of them, whose value names the cloud.
+import { PLATFORMS } from "./platforms/index.js";
+import { pluginCloudOf } from "./platforms/plugin-cloud.js";
 
-export type ClassifiedProvider = CloudProvider | "";
+/** A cloud's name, or "" for an environment whose cloud isn't known. */
+export type ClassifiedProvider = string;
 
 export function classifyProvider(
   vars: Record<string, string>
@@ -21,7 +24,7 @@ export function classifyProvider(
       return platform.id;
     }
   }
-  return "";
+  return pluginCloudOf(vars);
 }
 
 // Parses the tab-delimited `name\tvalue` lines emitted by the environment

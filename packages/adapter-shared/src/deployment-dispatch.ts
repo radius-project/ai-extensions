@@ -916,9 +916,9 @@ export function createDeployDispatchService(
         "app_file=" + request.appFile,
         "-f",
         "correlation_id=" + correlationId,
-        // Binds an AWS or GCP deploy to its cloud. The dispatcher otherwise
+        // Binds every other deploy to its cloud. The dispatcher otherwise
         // picks Azure first, including from a repository-level AZURE_CLIENT_ID.
-        ...(provider === "aws" || provider === "gcp" ?
+        ...(provider !== "azure" ?
           ["-f", `expected_provider=${provider}`]
         : []),
         "--repo",

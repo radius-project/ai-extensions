@@ -26,6 +26,9 @@ export const DEPLOY_AWS_FILE = "run-rad-commands-aws.yml";
 // Committed only while the GCP switch is on. The dispatcher's `gcp` job is
 // stripped otherwise, so nothing references it.
 export const DEPLOY_GCP_FILE = "run-rad-commands-gcp.yml";
+// Every cloud that a Radius plugin adds shares this one. Committed only while
+// the plugin cloud switch is on, with the dispatcher's `plugin` job.
+export const DEPLOY_PLUGIN_FILE = "run-rad-commands-plugin.yml";
 
 export const DEPLOY_TEMPLATE_VAR_TARGET_CLUSTER_ARCH_MODE =
   "TARGET_CLUSTER_ARCH_MODE";
@@ -125,8 +128,9 @@ export function generateDeployWorkflow(
     [DEPLOY_AZURE_FILE]: fill(DEPLOY_AZURE_FILE),
     [DEPLOY_AWS_FILE]: fill(DEPLOY_AWS_FILE)
   };
-  if (templates[DEPLOY_GCP_FILE])
-    files[DEPLOY_GCP_FILE] = fill(DEPLOY_GCP_FILE);
+  for (const file of [DEPLOY_GCP_FILE, DEPLOY_PLUGIN_FILE]) {
+    if (templates[file]) files[file] = fill(file);
+  }
   for (const [file, body] of Object.entries(files)) {
     assertNoUnresolvedPlaceholders(body, `deploy workflow "${file}"`);
   }

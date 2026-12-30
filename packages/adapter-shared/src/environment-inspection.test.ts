@@ -77,7 +77,7 @@ it("names a plugin's cloud, unless the environment is a built-in cloud's", async
   expect(result).toMatchObject({
     environments: [
       { provider: "aws", status: "pending" },
-      { provider: "fabrikam", status: "plan-only" }
+      { provider: "fabrikam", status: "pending" }
     ]
   });
 });

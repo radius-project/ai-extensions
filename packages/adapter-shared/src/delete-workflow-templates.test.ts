@@ -5,7 +5,9 @@ import {
   DELETE_APP_DISPATCHER_FILE,
   DELETE_ENV_DISPATCHER_FILE,
   DELETE_ENV_GCP_FILE,
-  DELETE_GCP_FILE
+  DELETE_ENV_PLUGIN_FILE,
+  DELETE_GCP_FILE,
+  DELETE_PLUGIN_FILE
 } from "@radius-project/core";
 import { renderDeleteWorkflowBundle } from "./delete-workflow-templates.js";
 
@@ -56,7 +58,29 @@ describe("delete workflow bundle", () => {
         expect(jobs(workflows[dispatcher])).not.toContain("gcp");
         expect(workflows[dispatcher]).not.toContain("-gcp.yml");
         expect(jobs(workflows[dispatcher]).includes("aws")).toBe(includeAws);
+        expect(jobs(workflows[dispatcher])).not.toContain("plugin");
+        expect(workflows[dispatcher]).not.toContain("-plugin.yml");
       }
     }
   );
+
+  it("adds the plugin cloud workflows and dispatcher jobs while they are on", async () => {
+    const workflows = await renderDeleteWorkflowBundle(
+      "dev",
+      false,
+      source,
+      template,
+      false,
+      true
+    );
+    expect(workflows).toHaveProperty(DELETE_PLUGIN_FILE);
+    expect(workflows).toHaveProperty(DELETE_ENV_PLUGIN_FILE);
+    for (const dispatcher of [
+      DELETE_APP_DISPATCHER_FILE,
+      DELETE_ENV_DISPATCHER_FILE
+    ]) {
+      expect(jobs(workflows[dispatcher])).toContain("plugin");
+      expect(jobs(workflows[dispatcher])).not.toContain("gcp");
+    }
+  });
 });

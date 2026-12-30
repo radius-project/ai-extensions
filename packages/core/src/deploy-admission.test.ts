@@ -110,6 +110,19 @@ describe("deployment target admission", () => {
     ).toMatchObject({ status: 400 });
   });
 
+  it("admits a plugin cloud only while plugin clouds are on", () => {
+    const input = { ...previous, provider: "fabrikam" };
+    const on = { ...options(), pluginCloudsEnabled: true };
+    expect(resolveDeploymentTarget(input, on)).toEqual({ target: input });
+    expect(resolveDeploymentTarget(input, options())).toMatchObject({
+      status: 400
+    });
+    for (const provider of ["gcp", "kubernetes", "../aws"])
+      expect(
+        resolveDeploymentTarget({ ...previous, provider }, on)
+      ).toMatchObject({ status: 400 });
+  });
+
   it("preserves enabled AWS and explicit model selection", () => {
     const input = {
       ...previous,

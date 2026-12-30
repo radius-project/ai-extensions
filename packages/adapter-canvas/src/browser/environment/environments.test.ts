@@ -179,7 +179,7 @@ describe("environment records and markup", () => {
     ["aws", "AWS"],
     ["azure", "Azure"],
     ["gcp", "Google Cloud"],
-    ["custom", "custom"],
+    ["custom", "Custom"],
     ["", "—"]
   ])("labels provider %s", (provider, expected) => {
     expect(providerLabel(provider)).toBe(expected);
@@ -193,7 +193,6 @@ describe("environment records and markup", () => {
     ["unverified", "Unverified"],
     ["deleting", "Deleting…"],
     ["unknown", "Available"],
-    ["plan-only", "Plan only"],
     ["mystery", "Pending"]
   ])("renders %s as text without a colored circle", (status, label) => {
     expect(environmentStatusMarkup(status)).toBe(label);

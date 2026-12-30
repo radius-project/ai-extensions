@@ -384,6 +384,7 @@ export async function runSetup(
             typeof value === "string" ? value : undefined
           ),
         report: () => {},
+        writeEnvironmentSecrets: async () => {},
         azureCredential: () => ({}),
         awsCredential: () => ({}),
         optionalString: (value) => (typeof value === "string" ? value : "")

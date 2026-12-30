@@ -9,6 +9,7 @@ import {
   deployWorkflowFiles,
   stripAwsDispatcherJob,
   stripGcpDispatcherJob,
+  stripPluginDispatcherJob,
   stripWorkflowRunTrigger,
   assertTrustedGeneratedWorkflow,
   type DeployWorkflowOptions
@@ -48,14 +49,16 @@ export function createDeploymentTemplates(ports: DeploymentTemplatePorts) {
     options: DeployWorkflowOptions & {
       includeAws?: boolean;
       includeGcp?: boolean;
+      includePlugins?: boolean;
     } = {}
   ): Promise<Record<string, string>> => {
     const {
       includeAws = false,
       includeGcp = false,
+      includePlugins = false,
       ...deployOptions
     } = options;
-    const files = deployWorkflowFiles(includeAws, includeGcp);
+    const files = deployWorkflowFiles(includeAws, includeGcp, includePlugins);
     const bodies = await Promise.all(files.map(readTemplate));
     const templates: Record<string, string> = {};
     files.forEach((file, index) => {
@@ -79,6 +82,10 @@ export function createDeploymentTemplates(ports: DeploymentTemplatePorts) {
         );
       if (!includeGcp)
         generated[DEPLOY_DISPATCHER_FILE] = stripGcpDispatcherJob(
+          generated[DEPLOY_DISPATCHER_FILE]
+        );
+      if (!includePlugins)
+        generated[DEPLOY_DISPATCHER_FILE] = stripPluginDispatcherJob(
           generated[DEPLOY_DISPATCHER_FILE]
         );
     }

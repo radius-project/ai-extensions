@@ -543,7 +543,7 @@ describe("providerLabel", () => {
     ["aws", "AWS"],
     ["azure", "Azure"],
     ["gcp", "Google Cloud"],
-    ["oci", "oci"],
+    ["fabrikam", "Fabrikam"],
     ["", "—"],
     [undefined, "—"]
   ])("labels %s as %s", (input, expected) => {

@@ -64,9 +64,10 @@ export const GITHUB_IDENTITY_IDS = {
   repair: "env-gh-repair"
 } as const;
 
-export type CredentialProvider = "azure" | "aws" | "gcp";
+/** "azure", "aws", "gcp", or the name of a cloud that a Radius plugin adds. */
+export type CredentialProvider = string;
 // The providers whose infrastructure the form discovers.
-export type DiscoveryProvider = Exclude<CredentialProvider, "gcp">;
+export type DiscoveryProvider = "azure" | "aws";
 
 export interface CredentialProfile {
   readonly name: string;
@@ -79,6 +80,10 @@ export interface CredentialProfile {
   readonly roleArn?: string;
   readonly projectId?: string;
   readonly projectNumber?: string;
+  /** Plugin clouds only: where resources go, by segment. */
+  readonly scope?: Readonly<Record<string, string>>;
+  /** Plugin clouds only: the kind of credential the environment asks for. */
+  readonly credential?: string;
   readonly user?: string;
 }
 
@@ -152,6 +157,15 @@ function parseCredentialProfile(entry: unknown): CredentialProfile | null {
     roleArn: optionalString(entry, "roleArn"),
     projectId: optionalString(entry, "projectId"),
     projectNumber: optionalString(entry, "projectNumber"),
+    scope:
+      isRecord(entry["scope"]) ?
+        Object.fromEntries(
+          Object.entries(entry["scope"]).filter(
+            (part): part is [string, string] => typeof part[1] === "string"
+          )
+        )
+      : undefined,
+    credential: optionalString(entry, "credential"),
     user: optionalString(entry, "user")
   };
 }
@@ -288,7 +302,7 @@ export function providerLabel(provider: string | undefined): string {
   if (provider === "aws") return "AWS";
   if (provider === "gcp") return "Google Cloud";
   if (provider === "azure") return "Azure";
-  return provider || "—";
+  return provider ? provider.charAt(0).toUpperCase() + provider.slice(1) : "—";
 }
 
 export function githubAccountLabel(
@@ -453,7 +467,26 @@ export function profileDetailSpecs(
   provider: CredentialProvider
 ): readonly ElementSpec[] {
   const specs: ElementSpec[] = [];
-  if (provider === "gcp") {
+  if (profile.scope) {
+    specs.push(
+      {
+        tag: "div",
+        attrs: { style: `${TERTIARY_STYLE}margin-bottom:4px;` },
+        text: "Radius signs in with a key that you enter next. GitHub keeps it as a secret on the environment."
+      },
+      ...Object.entries(profile.scope).map(([segment, value]): ElementSpec => ({
+        tag: "div",
+        children: [
+          {
+            tag: "span",
+            attrs: { style: TERTIARY_STYLE },
+            text: `${providerLabel(segment.replace(/s$/, ""))}: `
+          },
+          { tag: "strong", attrs: { style: STRONG_STYLE }, text: value }
+        ]
+      }))
+    );
+  } else if (provider === "gcp") {
     specs.push({
       tag: "div",
       attrs: { style: `${TERTIARY_STYLE}margin-bottom:4px;` },
@@ -700,10 +733,7 @@ export function initializeCredentialProfilesPanel(
       deps.onProfileChange(null);
       return;
     }
-    const provider: CredentialProvider =
-      selectedProfile.provider === "aws" || selectedProfile.provider === "gcp" ?
-        selectedProfile.provider
-      : "azure";
+    const { provider } = selectedProfile;
     if (providerInput) providerInput.value = provider;
 
     if (statusEl) {
@@ -719,7 +749,9 @@ export function initializeCredentialProfilesPanel(
     const identityDesc = context.dom.byId("env-identity-desc");
     if (identityDesc) {
       identityDesc.textContent =
-        provider === "gcp" ?
+        selectedProfile.scope ?
+          "Radius signs in to the cloud with the key below."
+        : provider === "gcp" ?
           "GitHub Actions deploys through a workload identity pool in the project that trusts this repository, over OIDC, with no stored secrets. Setup creates it."
         : provider === "aws" ?
           "The IAM role GitHub Actions assumes to deploy, over OIDC, with no stored secrets."
@@ -733,8 +765,8 @@ export function initializeCredentialProfilesPanel(
     if (panelGcpEl) panelGcpEl.style.display = provider === "gcp" ? "" : "none";
     if (deployBtn) deployBtn.disabled = false;
     deps.onProfileChange(selectedProfile);
-    // GCP has nothing to discover: the form asks where its workloads run.
-    if (provider === "gcp") return;
+    // The others have nothing to discover: the form asks where workloads run.
+    if (provider !== "azure" && provider !== "aws") return;
     const refreshBtn = provider === "aws" ? awsRefreshBtn : azureRefreshBtn;
     if (refreshBtn) refreshBtn.disabled = false;
     deps.discoverResources(
@@ -793,13 +825,9 @@ export function initializeCredentialProfilesPanel(
       const payload = await response.json();
       if (!scope.active || token !== profilesToken) return;
       const parsed = parseCredentialProfiles(payload);
-      profiles = parsed.filter((profile) => {
-        const provider = profile.provider;
-        return (
-          (provider === "azure" || provider === "aws" || provider === "gcp") &&
-          deps.selectableProviders.includes(provider)
-        );
-      });
+      profiles = parsed.filter((profile) =>
+        deps.selectableProviders.includes(profile.provider)
+      );
       unsupportedProfileCount = parsed.length - profiles.length;
       renderProfileOptions();
       setProfileValue(

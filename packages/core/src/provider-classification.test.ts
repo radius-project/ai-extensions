@@ -15,6 +15,14 @@ describe("classifyProvider", () => {
     );
   });
 
+  it("names a plugin's cloud, unless a built-in cloud's marker is there", () => {
+    expect(classifyProvider({ RADIUS_CLOUD: "fabrikam" })).toBe("fabrikam");
+    expect(classifyProvider({ RADIUS_CLOUD: "azure" })).toBe("");
+    expect(
+      classifyProvider({ RADIUS_CLOUD: "fabrikam", AWS_ROLE_ARN: "" })
+    ).toBe("aws");
+  });
+
   it("classifies GCP by the canonical GCP_WORKLOAD_IDENTITY_PROVIDER variable", () => {
     expect(
       classifyProvider({

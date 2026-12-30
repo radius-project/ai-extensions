@@ -1,6 +1,9 @@
 import { Readable } from "node:stream";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { describe, expect, it } from "vitest";
+import { parsePluginCloud } from "@radius-project/core";
+import { parse as parseYaml } from "yaml";
+import { fabrikamDescription } from "../../../test/support/pages/plugin-cloud.js";
 import { createRequestContext } from "../request-context.js";
 import {
   createIdentityProfilesRoutes,
@@ -230,6 +233,68 @@ describe("identity-profiles routes (SU-06, SU-07)", () => {
       "POST /api/delete-credential-profile",
       "POST /api/verify-gcp-login"
     ]);
+  });
+
+  describe("saving a plugin cloud's profile", () => {
+    const parsed = parsePluginCloud(parseYaml(fabrikamDescription()));
+    if (!parsed.ok) throw new Error(parsed.error);
+    const { cloud } = parsed;
+    const save = async (change: Record<string, unknown>) => {
+      const saved: unknown[] = [];
+      const recording = await run(
+        "POST",
+        "/api/save-credential-profile",
+        JSON.stringify({
+          repo: "octo/app",
+          name: "fabrikam-dev",
+          provider: "fabrikam",
+          scope: { projects: "demo", regions: "region-1" },
+          credential: "apiKey",
+          ...change
+        }),
+        handleSaveCredentialProfile,
+        dependencies({
+          pluginClouds: {
+            enabled: true,
+            read: async () => ({ clouds: [cloud], problems: [] }),
+            find: async (name) => (name === cloud.name ? cloud : null)
+          },
+          saveCredentialProfile: (_repo, profile) => {
+            saved.push(profile);
+            return { name: "fabrikam-dev" };
+          }
+        })
+      );
+      return { recording, saved };
+    };
+
+    it("keeps where resources go and how to sign in, and drops anything else", async () => {
+      const { recording, saved } = await save({
+        key: "NOT-A-REAL-KEY",
+        scope: { projects: "demo", regions: "region-1", other: "x" }
+      });
+      expect(recording.status).toBe(200);
+      expect(saved).toEqual([
+        {
+          name: "fabrikam-dev",
+          provider: "fabrikam",
+          credential: "apiKey",
+          scope: { projects: "demo", regions: "region-1" }
+        }
+      ]);
+    });
+
+    it.each([
+      [{ provider: "adatum" }, "doesn't know the cloud"],
+      [{ scope: { projects: "demo" } }, "Region must have"],
+      [{ scope: undefined }, "Project must have"],
+      [{ credential: "password" }, "Choose how to sign in to Fabrikam."]
+    ])("refuses %j", async (change, error) => {
+      const { recording, saved } = await save(change);
+      expect(recording.status).toBe(400);
+      expect(recording.body).toContain(error);
+      expect(saved).toEqual([]);
+    });
   });
 
   // ── GET /api/credential-profiles (SU-07) ───────────────────────────────────

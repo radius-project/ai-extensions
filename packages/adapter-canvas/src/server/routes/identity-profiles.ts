@@ -10,7 +10,12 @@ import {
   verifyAwsCliSession,
   type AwsCliRunner
 } from "../services/aws-cli-session.js";
-import { gcpProfileFieldError } from "@radius-project/core";
+import {
+  gcpProfileFieldError,
+  isPluginCloudName,
+  pluginCloudSettings
+} from "@radius-project/core";
+import type { PluginCloudSource } from "../../plugin-clouds.js";
 import {
   verifyGcloudSession,
   type GcloudRunner
@@ -28,6 +33,8 @@ export interface IdentityProfilesDependencies {
   // Off unless the composition root turns GCP on. In fake mode a GCP profile
   // is checked for shape only, because deploys call the GCP fake.
   gcp?: GcpSwitch;
+  // Off unless the composition root turns plugin clouds on.
+  pluginClouds?: PluginCloudSource;
   listCredentialProfiles(repo: string): CredentialProfile[];
   saveCredentialProfile(
     repo: string,
@@ -295,7 +302,45 @@ export async function handleSaveCredentialProfile(
       return;
     }
     let profile = data;
-    if (data.provider === "gcp") {
+    const pluginCloud =
+      data.provider && isPluginCloudName(data.provider) ?
+        await dependencies.pluginClouds?.find(data.provider)
+      : null;
+    if (data.provider && isPluginCloudName(data.provider)) {
+      const settings =
+        pluginCloud ?
+          pluginCloudSettings(pluginCloud, {
+            scope: { ...data.scope },
+            credential: String(data.credential || "")
+          })
+        : {
+            ok: false as const,
+            error: `Radius Canvas doesn't know the cloud "${data.provider}".`
+          };
+      if (!settings.ok) {
+        response.setHeader("Content-Type", "application/json");
+        response.writeHead(400);
+        response.end(
+          JSON.stringify({
+            code: "plugin-cloud-input-invalid",
+            error: settings.error
+          })
+        );
+        return;
+      }
+      // Only these: a profile is a file on this computer, so never a key.
+      const parts = settings.settings.scope.split("/");
+      profile = {
+        name,
+        provider: data.provider,
+        credential: settings.settings.credential,
+        scope: Object.fromEntries(
+          parts.flatMap((part, index) =>
+            index % 2 === 0 ? [[part, parts[index + 1]]] : []
+          )
+        )
+      };
+    } else if (data.provider === "gcp") {
       const verified = await verifyGcpProfile({ ...data }, dependencies);
       if (!verified.ok) {
         response.setHeader("Content-Type", "application/json");

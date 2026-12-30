@@ -13,6 +13,11 @@ import type { CanvasServerEntry } from "../../../src/server/types.js";
 import type { EnvironmentOperationRunner } from "../../../src/server.js";
 import type { EnvironmentAccountContext } from "../../../src/runtime/environment-account-context.js";
 import { GCP_OFF, type GcpSwitch } from "../../../src/gcp-switch.js";
+import {
+  createPluginCloudSource,
+  PLUGIN_CLOUDS_OFF,
+  type PluginCloudSource
+} from "../../../src/plugin-clouds.js";
 import { createDeploymentTools } from "../../../src/runtime/deployment-tools.js";
 import { createDeployModelSource } from "../../../src/server/services/deploy-model-source.js";
 import { fetchWorkspaceFile } from "../../../src/workspace.js";
@@ -500,6 +505,8 @@ interface CanvasHarnessOptions {
   awsEnabled?: boolean;
   /** The GCP switch, off by default as it is for users. */
   gcp?: GcpSwitch;
+  /** The clouds that Radius plugins add, off by default as they are for users. */
+  pluginClouds?: PluginCloudSource;
   /**
    * Cloud mode only: an absolute path to a real clone to run against, disjoint
    * from the checkout running the suite. The caller owns its lifecycle; the
@@ -1949,6 +1956,7 @@ export class CanvasHarness {
       deploymentRuntime = production.createProductionDeploymentRuntime({
         awsEnabled: options.awsEnabled ?? false,
         gcpEnabled: options.gcp?.enabled === true,
+        pluginCloudsEnabled: options.pluginClouds?.enabled === true,
         reserveMutation: reserveDeploymentMutation
       });
       deploymentRuntime.subscribeDispatch(production.invalidateDeployListCache);
@@ -1961,6 +1969,7 @@ export class CanvasHarness {
         accountContext,
         awsEnabled: options.awsEnabled ?? false,
         gcp: options.gcp ?? GCP_OFF,
+        pluginClouds: options.pluginClouds ?? PLUGIN_CLOUDS_OFF,
         invalidateEnvironmentListing: production.invalidateEnvironmentListCache,
         get environmentOperationRunner() {
           return environmentOperationRunner;
@@ -1976,6 +1985,7 @@ export class CanvasHarness {
           accountContext,
           awsEnabled: options.awsEnabled ?? false,
           gcp: options.gcp ?? GCP_OFF,
+          pluginClouds: options.pluginClouds ?? PLUGIN_CLOUDS_OFF,
           deploymentRuntime,
           serverDependencies: {
             preferredPort: async () => 0,
@@ -2671,15 +2681,27 @@ export class CanvasHarness {
 
 export const test = base.extend<{
   awsEnabled: boolean;
+  pluginCloudFiles: Readonly<Record<string, string>> | null;
   canvas: CanvasHarness;
 }>({
   // Opt in per describe block with `test.use({ awsEnabled: true })`.
   awsEnabled: [false, { option: true }],
-  canvas: async ({ page, awsEnabled }, use, testInfo) => {
+  // The files of the extension's clouds folder. Null leaves plugin clouds off.
+  pluginCloudFiles: [null, { option: true }],
+  canvas: async ({ page, awsEnabled, pluginCloudFiles }, use, testInfo) => {
+    const clouds = testInfo.outputPath("clouds");
+    if (pluginCloudFiles) {
+      await fs.mkdir(clouds, { recursive: true });
+      for (const [file, content] of Object.entries(pluginCloudFiles))
+        await fs.writeFile(path.join(clouds, file), content);
+    }
     const canvas = await CanvasHarness.create({
       page,
       title: testInfo.title,
-      awsEnabled
+      awsEnabled,
+      ...(pluginCloudFiles ?
+        { pluginClouds: createPluginCloudSource(clouds) }
+      : {})
     });
     try {
       await use(canvas);

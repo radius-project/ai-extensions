@@ -1,7 +1,7 @@
 import {
   fetchPluginRecipePack,
-  isPluginCloudName,
-  pluginRecipePackPath,
+  type PluginCloud,
+  type PluginRecipePackSource,
   type RecipeTemplateReader
 } from "@radius-project/core";
 import type { CanvasState } from "../../shared.js";
@@ -23,29 +23,31 @@ export interface PlannedRecipeDependencies {
   // The recipe pack the Canvas knows for a built-in cloud, or the Kubernetes
   // one for any other.
   fetchKnownPack(provider: string): Promise<unknown[]>;
-  readFile(app: PlannedApp, path: string): Promise<string | null>;
+  findCloud(name: string): Promise<PluginCloud | null>;
+  // Null when the file can't be read.
+  readPack(source: PluginRecipePackSource): Promise<string | null>;
   readTemplate: RecipeTemplateReader;
   report(message: string): void;
 }
 
-// A cloud that a plugin adds brings no recipes, so its pack is in the app's
-// repository.
+// A plugin cloud's file names its recipe pack, at one commit.
 export function createPlannedRecipeReader(
   dependencies: PlannedRecipeDependencies
 ): PlannedRecipeReader {
   return async (provider, app) => {
-    const pack =
-      isPluginCloudName(provider) ?
-        await dependencies.readFile(app, pluginRecipePackPath(provider))
-      : null;
-    return pack ?
-        fetchPluginRecipePack(
-          pack,
-          provider,
-          app.resourceTypes,
-          dependencies.readTemplate,
-          dependencies.report
-        )
-      : dependencies.fetchKnownPack(provider);
+    const cloud = await dependencies.findCloud(provider);
+    if (!cloud) return dependencies.fetchKnownPack(provider);
+    const pack = await dependencies.readPack(cloud.recipePack);
+    if (!pack)
+      throw new Error(
+        `Could not read the ${cloud.displayName} recipe pack from ${cloud.recipePack.repository}.`
+      );
+    return fetchPluginRecipePack(
+      pack,
+      provider,
+      app.resourceTypes,
+      dependencies.readTemplate,
+      dependencies.report
+    );
   };
 }

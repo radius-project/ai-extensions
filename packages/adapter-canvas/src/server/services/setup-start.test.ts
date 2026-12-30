@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
-import { isKubernetesNamespace } from "@radius-project/core";
+import { isKubernetesNamespace, parsePluginCloud } from "@radius-project/core";
+import { parse as parseYaml } from "yaml";
+import { fabrikamDescription } from "../../../test/support/pages/plugin-cloud.js";
 import {
   isValidRepoSlug,
   isResourceGroupName,
@@ -98,6 +100,102 @@ function harness(
     start: createSetupStartService(deps)
   };
 }
+const fabrikam = {
+  provider: "fabrikam",
+  repo: "fixture/app",
+  environment: "dev",
+  scope: { projects: "demo", regions: "region-1" },
+  credential: "apiKey",
+  secrets: { key: "NOT-A-REAL-KEY" },
+  kubeconfig:
+    'clusters: [{cluster: {server: "https://apps.fabrikam.example:6443"}}]\nusers: [{user: {token: NOT-A-REAL-TOKEN}}]\n',
+  namespace: "shop"
+};
+
+describe("starting setup on a plugin cloud", () => {
+  function pluginHarness() {
+    const parsed = parsePluginCloud(parseYaml(fabrikamDescription()));
+    if (!parsed.ok) throw new Error(parsed.error);
+    const { cloud } = parsed;
+    const h = harness();
+    const pluginCloudSecrets = {
+      hold: vi.fn(),
+      drop: vi.fn(),
+      write: vi.fn()
+    };
+    Object.assign(h.deps, {
+      pluginClouds: {
+        enabled: true,
+        read: async () => ({ clouds: [cloud], problems: [] }),
+        find: async (name: string) => (name === cloud.name ? cloud : null)
+      },
+      pluginCloudSecrets
+    });
+    return { ...h, pluginCloudSecrets };
+  }
+
+  it("records what the environment needs, and never the key or kubeconfig", async () => {
+    const h = pluginHarness();
+    const accepted = await h.start({
+      data: fabrikam,
+      claimAccount: h.claimAccount
+    });
+    expect(accepted.status).toBe(202);
+    const saved = h.registry.latest(fabrikam.repo);
+    expect(saved.resumeRequest.environment).toMatchObject({
+      provider: "fabrikam",
+      cluster: "apps.fabrikam.example:6443",
+      namespace: "shop",
+      pluginCloud: {
+        scope: "projects/demo/regions/region-1",
+        credential: "apiKey",
+        fields: ["key"]
+      }
+    });
+    expect(JSON.stringify([saved, accepted])).not.toContain("NOT-A-REAL");
+    expect(h.pluginCloudSecrets.hold).toHaveBeenCalledWith(
+      saved.operationId,
+      new Map([
+        ["RADIUS_CLOUD_FIELD_KEY", "NOT-A-REAL-KEY"],
+        ["RADIUS_CLOUD_KUBECONFIG", fabrikam.kubeconfig]
+      ])
+    );
+  });
+
+  it.each([
+    [{ provider: "adatum" }, "provider-unsupported"],
+    [{ scope: { projects: "demo" } }, "invalid-plugin-cloud-input"],
+    [{ scope: null }, "invalid-plugin-cloud-input"],
+    [{ credential: "password" }, "invalid-plugin-cloud-input"],
+    [{ secrets: {} }, "invalid-plugin-cloud-input"],
+    [{ kubeconfig: "" }, "invalid-plugin-cloud-input"]
+  ])("refuses %j before any work", async (change, code) => {
+    const h = pluginHarness();
+    const result = await h.start({
+      data: { ...fabrikam, ...change },
+      claimAccount: h.claimAccount
+    });
+    expect(result).toMatchObject({ status: 400, body: { code } });
+    expect(JSON.stringify(result)).not.toContain("NOT-A-REAL");
+    expect(h.claimAccount).not.toHaveBeenCalled();
+    expect(h.pluginCloudSecrets.hold).not.toHaveBeenCalled();
+  });
+
+  it("refuses a plugin cloud while they are off", async () => {
+    const h = harness();
+    expect(
+      await h.start({ data: fabrikam, claimAccount: h.claimAccount })
+    ).toMatchObject({ status: 400, body: { code: "provider-unsupported" } });
+  });
+
+  it("forgets the key when nothing can run the setup", async () => {
+    const h = pluginHarness();
+    vi.mocked(h.deps.scheduleEnvironmentOperation).mockReturnValue(false);
+    await h.start({ data: fabrikam, claimAccount: h.claimAccount });
+    expect(h.pluginCloudSecrets.drop).toHaveBeenCalledOnce();
+  });
+});
+
 describe("shared setup admission", () => {
   it.each([
     [{}, "provider-unsupported"],

@@ -117,7 +117,10 @@ const pluginSources = [
 
 // CHANGELOG.md is written by `changeset version`, so it exists in a release
 // build but not in a plain local one.
-const optionalPluginSources = [[extensionDir, "CHANGELOG.md"]];
+const optionalPluginSources = [
+  [extensionDir, "CHANGELOG.md"],
+  [extensionDir, "clouds"]
+];
 
 // esbuild refuses a file it has no loader for, so an unlisted extension added
 // to the plugin tree fails the build instead of silently not shipping.
@@ -126,7 +129,8 @@ const pluginAssetLoaders = {
   ".json": "copy",
   ".md": "copy",
   ".mjs": "copy",
-  ".png": "copy"
+  ".png": "copy",
+  ".yaml": "copy"
 };
 
 // CI stamps an edge version (e.g. 0.1.0-edge-0b33186) so a published

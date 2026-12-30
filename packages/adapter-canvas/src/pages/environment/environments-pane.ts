@@ -2,7 +2,9 @@
 // page: the environment table, the creation form, and the operation progress
 // and failure panels the client script drives.
 
+import type { PluginClouds } from "../../plugin-clouds.js";
 import { escapeHtml } from "../../shared.js";
+import { pluginEnvironmentPanelMarkup } from "./plugin-cloud-panels.js";
 import { KUBERNETES_NAMESPACE_PATTERN } from "@radius-project/core/platforms";
 import { defaultAwsDeployRoleName } from "../../aws-deploy-role-name.js";
 
@@ -13,6 +15,8 @@ export interface EnvironmentsPaneOptions {
   deployDefaultBranch: string;
   // The GCP switch. Off, the GCP infrastructure panel isn't rendered.
   gcpEnabled?: boolean;
+  // The clouds that Radius plugins add. None while their switch is off.
+  pluginClouds?: PluginClouds;
 }
 
 // GCP workloads run on a Kubernetes cluster the deploy runner reaches, not on
@@ -336,7 +340,7 @@ export function environmentsPaneMarkup(
     <!-- 2 · Connect GitHub to a cloud -->
     <div class="rad-section">
       <div class="rad-section__title">2 · Connect GitHub to a cloud</div>
-      <div class="rad-section__desc">Radius wires a passwordless OIDC trust so GitHub Actions can deploy into this environment — no secrets stored in the repo. These are the two ends of that trust, not a choice between them: the cloud credentials are the profile you selected, shown here to confirm.</div>
+      <div class="rad-section__desc" id="env-trust-desc">Radius wires a passwordless OIDC trust so GitHub Actions can deploy into this environment — no secrets stored in the repo. These are the two ends of that trust, not a choice between them: the cloud credentials are the profile you selected, shown here to confirm.</div>
 
       <div class="rad-conn">
         <!-- GitHub side of the trust. The account combo is populated by
@@ -503,7 +507,7 @@ export function environmentsPaneMarkup(
         </div>
         <div id="aws-infra-warning" class="status info" role="status" hidden style="margin-top:8px;"></div>
       </div>
-${options.gcpEnabled ? GCP_INFRA_PANEL : ""}    </div>
+${options.gcpEnabled ? GCP_INFRA_PANEL : ""}${(options.pluginClouds?.clouds ?? []).map(pluginEnvironmentPanelMarkup).join("")}    </div>
 
     <div id="deploy-status" style="margin-top:12px; display:none;"></div>
 

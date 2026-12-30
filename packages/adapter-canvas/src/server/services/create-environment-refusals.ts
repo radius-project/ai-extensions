@@ -12,6 +12,7 @@ import {
 import {
   admitSetupOperation,
   type SetupAdmissionIssue,
+  type PluginCloudSettings,
   type SetupNamespaceIssue
 } from "@radius-project/core";
 
@@ -49,6 +50,8 @@ export interface CreateEnvironmentRequestData {
   accountId?: string;
   vpcId?: string;
   subnetIds?: string;
+  // Plugin clouds only, without the secret values.
+  pluginCloud?: PluginCloudSettings;
 }
 
 export interface AdmissionPorts {

@@ -104,7 +104,7 @@ export function providerLabel(provider: string): string {
   if (provider === "aws") return "AWS";
   if (provider === "gcp") return "Google Cloud";
   if (provider === "azure") return "Azure";
-  return provider || "—";
+  return provider ? provider.charAt(0).toUpperCase() + provider.slice(1) : "—";
 }
 
 export function environmentStatusMarkup(status: string): string {
@@ -115,8 +115,7 @@ export function environmentStatusMarkup(status: string): string {
     pending: "Pending",
     unverified: "Unverified",
     deleting: "Deleting…",
-    unknown: "Available",
-    "plan-only": "Plan only"
+    unknown: "Available"
   };
   return labels[status] ?? labels.pending;
 }

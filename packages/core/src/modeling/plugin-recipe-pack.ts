@@ -6,13 +6,8 @@ import {
 } from "./recipe-pack.js";
 
 // What an app's Radius types become on a cloud that a plugin adds. The Canvas
-// has no table for such a cloud: the repository's recipe pack names a recipe for
-// each type, and the published recipe names the resources it creates.
-
-/** The same file name the deploy workflows use for AWS. */
-export function pluginRecipePackPath(cloud: string): string {
-  return `.radius/custom-recipe-pack-${cloud}.bicep`;
-}
+// has no table for such a cloud: its recipe pack names a recipe for each type, and
+// the published recipe names the resources it creates.
 
 /** Reads a published Bicep recipe's compiled template. Throws when it can't. */
 export type RecipeTemplateReader = (

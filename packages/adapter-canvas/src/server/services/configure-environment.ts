@@ -1,6 +1,10 @@
 import type { SelectedGhExecutor } from "../../gh.js";
 import type { SetupEnvironmentPorts } from "@radius-project/core";
-import { isSetupExecutionInterrupted } from "@radius-project/core";
+import {
+  isSetupExecutionInterrupted,
+  PLUGIN_CLOUD_KUBECONFIG_SECRET,
+  pluginCloudFieldSecret
+} from "@radius-project/core";
 import {
   admitCreateEnvironmentRequest,
   type AdmissionPorts,
@@ -12,6 +16,7 @@ import { createSetupEnvironmentPorts } from "./setup-environment-adapter.js";
 import { presentSetupVerificationSkip } from "./setup-environment-presentation.js";
 import type { GhCommandPresentation } from "../../gh-command-display.js";
 import type { GitHubEnvironmentReadResult } from "../services/github-environment.js";
+import type { PluginCloudSecrets } from "./plugin-cloud-secrets.js";
 import type { WorkflowTempFilePort } from "./create-environment-workflow-committer.js";
 import type {
   CreateEnvironmentCommandResult,
@@ -171,6 +176,8 @@ export interface ConfigureEnvironmentDependencies
   azureCredential(): Record<string, unknown>;
   awsCredential(): Record<string, unknown>;
   optionalString(value: unknown): string;
+  // Absent unless plugin clouds are on.
+  pluginCloudSecrets?: Pick<PluginCloudSecrets, "write">;
 
   // --- workflow generation and commit ---
   generateVerifyWorkflow(
@@ -331,7 +338,10 @@ const REQUIRED_BINDINGS = {
 } satisfies Record<
   Exclude<
     keyof ConfigureEnvironmentDependencies,
-    "ghCommandPresentation" | "tempFile" | "projectVerification"
+    | "ghCommandPresentation"
+    | "tempFile"
+    | "projectVerification"
+    | "pluginCloudSecrets"
   >,
   "function" | "string"
 >;
@@ -533,6 +543,13 @@ async function runConfigureEnvironmentService(
         isCurrentPresentation,
         provider,
         steps,
+        pluginCloudSecretNames:
+          data.pluginCloud ?
+            [
+              ...data.pluginCloud.fields.map(pluginCloudFieldSecret),
+              PLUGIN_CLOUD_KUBECONFIG_SECRET
+            ]
+          : [],
         stopBoundary,
         checkpoint,
         fail,

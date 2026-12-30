@@ -8,63 +8,9 @@
 // fragment unique in the document, so the credential client script can keep
 // addressing them by ID from either context.
 
-import type { PluginCloud, PluginCloudField } from "@radius-project/core";
 import { NO_PLUGIN_CLOUDS, type PluginClouds } from "../../plugin-clouds.js";
 import { escapeHtml } from "../../shared.js";
-
-function pluginFieldMarkup(id: string, field: PluginCloudField): string {
-  const label = `<label for="${id}">${escapeHtml(field.label)}</label>`;
-  const attributes = `id="${id}" data-plugin-cloud-field autocomplete="off"`;
-  const control =
-    field.jsonDocument ?
-      `<textarea ${attributes} class="rad-select" style="cursor:text;${field.secret ? " -webkit-text-security:disc;" : ""}" rows="5"></textarea>`
-    : `<input ${attributes} type="${field.secret ? "password" : "text"}" />`;
-  return `<div class="rad-field">${label}${control}</div>`;
-}
-
-// A cloud the Canvas has no code for: its plugin says what to ask.
-function pluginPanelMarkup(cloud: PluginCloud): string {
-  const id = `plugin-${cloud.name}`;
-  const name = escapeHtml(cloud.displayName);
-  const scope = cloud.scope
-    .map((field) => pluginFieldMarkup(`${id}-${field.name}`, field))
-    .join("");
-  const choice =
-    cloud.signIns.length > 1 ?
-      `
-      <div class="rad-field" style="margin-top:14px;">
-        <label for="${id}-sign-in">Sign in with</label>
-        <select id="${id}-sign-in" data-plugin-cloud-sign-in-choice>${cloud.signIns
-          .map(
-            ({ kind, label }) =>
-              `<option value="${kind}">${escapeHtml(label)}</option>`
-          )
-          .join("")}</select>
-      </div>`
-    : "";
-  const signIns = cloud.signIns
-    .map(
-      (signIn, index) => `
-      <div data-plugin-cloud-sign-in="${signIn.kind}" style="margin-top:14px;${index === 0 ? "" : " display:none;"}">
-        ${signIn.fields
-          .map((field) =>
-            pluginFieldMarkup(`${id}-${signIn.kind}-${field.name}`, field)
-          )
-          .join("")}
-        <div class="rad-field__help">${escapeHtml(signIn.description)}</div>
-      </div>`
-    )
-    .join("");
-  return `<!-- ${cloud.name}, from its plugin -->
-    <div id="cred-panel-${id}" class="rad-section" data-plugin-cloud="${cloud.name}" style="display:none;">
-      <div class="rad-section__title">Account</div>
-      <div class="rad-section__desc">${name} comes from the plugin ${escapeHtml(cloud.image.split("@")[0])}.</div>
-      <div style="display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-top:14px;">${scope}</div>${choice}${signIns}
-      <div class="status info">Preview: the Canvas can't create ${name} environments yet. It doesn't save or send what you enter here.</div>
-    </div>
-
-    `;
-}
+import { pluginProfilePanelMarkup } from "./plugin-cloud-panels.js";
 
 // AWS stays "coming soon" until the developer-only AWS switch is on. GCP is a
 // prototype, offered only while the GCP switch is on.
@@ -158,7 +104,7 @@ export function credentialFormMarkup(
 
     `
       : ""
-    }${pluginClouds.clouds.map(pluginPanelMarkup).join("")}<div id="cred-verify-status" class="rad-verified-line" style="margin-top:14px; display:none;"></div>
+    }${pluginClouds.clouds.map(pluginProfilePanelMarkup).join("")}<div id="cred-verify-status" class="rad-verified-line" style="margin-top:14px; display:none;"></div>
     <div id="cred-verify-action" style="margin-top:10px;"></div>
 
     <div class="rad-section">

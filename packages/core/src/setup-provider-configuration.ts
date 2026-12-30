@@ -5,7 +5,16 @@ import {
   GCP_GKE_LOCATION_VARIABLE,
   GCP_GKE_RBAC_USER_VARIABLE
 } from "./platforms/gcp-gke.js";
-import type { CloudProvider } from "./platforms/types.js";
+import {
+  PLUGIN_CLOUD_CLUSTER_VARIABLE,
+  PLUGIN_CLOUD_CREDENTIAL_VARIABLE,
+  PLUGIN_CLOUD_FIELDS_VARIABLE,
+  PLUGIN_CLOUD_IMAGE_VARIABLE,
+  PLUGIN_CLOUD_PACK_VARIABLE,
+  PLUGIN_CLOUD_SCOPE_VARIABLE,
+  PLUGIN_CLOUD_VARIABLE,
+  type PluginCloudSettings
+} from "./platforms/plugin-cloud.js";
 
 export const AWS_TRUST_SUBJECTS_VARIABLE = "AWS_TRUST_SUBJECTS";
 // The permissions boundary the containers Recipe puts on every app role.
@@ -51,6 +60,9 @@ export interface SetupProviderConfigurationInput {
   gcpAccess?: string;
   // True when deploys call the prototype's GCP fake instead of Google.
   gcpFake?: boolean;
+  // Plugin clouds only. The secret values are never part of the setup data:
+  // see `writeEnvironmentSecrets`.
+  pluginCloud?: PluginCloudSettings;
 }
 
 export interface SetupProviderCredentialPorts {
@@ -64,18 +76,21 @@ export interface SetupProviderCredentialPorts {
 }
 
 export interface SetupProviderCredentialStatus {
-  provider: CloudProvider;
+  provider: string;
   credentialsComplete: boolean;
 }
 
 export type SetupProviderConfigurationEvent =
   | { kind: "configuration-started" }
   | { kind: "azure-values-configured"; count: number }
-  | { kind: "credentials-missing"; provider: CloudProvider }
+  | { kind: "credentials-missing"; provider: string }
   | { kind: "azure-role-guidance"; assignee: string; scope: string };
 
 export interface SetupProviderConfigurationPorts extends SetupProviderCredentialPorts {
   setEnvironmentVariable(name: string, value: unknown): Promise<boolean>;
+  // Saves the values a person entered for a plugin cloud as secrets on the
+  // GitHub environment. They reach nothing else.
+  writeEnvironmentSecrets(): Promise<void>;
   report(event: SetupProviderConfigurationEvent): void;
 }
 
@@ -121,6 +136,7 @@ export function setupProviderCredentialStatus(
       })
     };
   }
+  if (data.pluginCloud) return { provider, credentialsComplete: true };
   return {
     provider: "aws",
     credentialsComplete: cloudCredentialsComplete("aws", {
@@ -242,6 +258,43 @@ export async function applySetupProviderConfiguration(
     if (!status.credentialsComplete) {
       ports.report({ kind: "credentials-missing", provider: "gcp" });
     }
+    return status;
+  }
+
+  if (data.pluginCloud) {
+    const settings = data.pluginCloud;
+    // The marker first, as GCP does.
+    await ports.setEnvironmentVariable(PLUGIN_CLOUD_VARIABLE, provider);
+    await ports.setEnvironmentVariable(
+      PLUGIN_CLOUD_IMAGE_VARIABLE,
+      settings.image
+    );
+    await ports.setEnvironmentVariable(
+      PLUGIN_CLOUD_SCOPE_VARIABLE,
+      settings.scope
+    );
+    await ports.setEnvironmentVariable(
+      PLUGIN_CLOUD_CREDENTIAL_VARIABLE,
+      settings.credential
+    );
+    await ports.setEnvironmentVariable(
+      PLUGIN_CLOUD_FIELDS_VARIABLE,
+      settings.fields.join(",")
+    );
+    await ports.setEnvironmentVariable(
+      PLUGIN_CLOUD_PACK_VARIABLE,
+      settings.recipePack
+    );
+    await ports.setEnvironmentVariable(
+      PLUGIN_CLOUD_CLUSTER_VARIABLE,
+      data.cluster || ""
+    );
+    await ports.setEnvironmentVariable("KUBERNETES_NAMESPACE", data.namespace);
+    await ports.setEnvironmentVariable(
+      RADIUS_ENVIRONMENT_DELETED_VARIABLE,
+      "false"
+    );
+    await ports.writeEnvironmentSecrets();
     return status;
   }
 

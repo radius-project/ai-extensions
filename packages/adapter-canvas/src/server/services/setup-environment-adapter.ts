@@ -40,6 +40,8 @@ export function createSetupEnvironmentPorts(input: {
   isCurrentPresentation?: () => boolean;
   provider: string;
   steps: string[];
+  // The secrets a plugin cloud's environment needs, by name.
+  pluginCloudSecretNames?: readonly string[];
   stopBoundary(boundary: string): Promise<boolean>;
   checkpoint(boundary: string): Promise<boolean>;
   fail(
@@ -192,6 +194,22 @@ export function createSetupEnvironmentPorts(input: {
     azureCredential: () => d.azureCredential(),
     awsCredential: () => d.awsCredential(),
     optionalString: (value) => d.optionalString(value),
+    writeEnvironmentSecrets: async ({ targetRepo, envName }) => {
+      if (!d.pluginCloudSecrets)
+        throw new Error("Creating plugin cloud environments isn't turned on.");
+      await d.pluginCloudSecrets.write(
+        {
+          operationId: operation.operationId,
+          repo: targetRepo,
+          environment: envName,
+          expected: input.pluginCloudSecretNames ?? []
+        },
+        (args, options) => executor.run(args, { timeout: 20000, ...options })
+      );
+      pushStep(
+        `✅ Saved the key and kubeconfig as secrets on GitHub environment "${envName}".`
+      );
+    },
     envListCacheDelete: (repo) => d.envListCacheDelete(repo),
     ociStateBackend: d.ociStateBackend,
     defaultStateArchive: d.defaultStateArchive,

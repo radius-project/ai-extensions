@@ -9,6 +9,10 @@ import {
   type PrepareDeleteJournal
 } from "@radius-project/adapter-shared";
 import {
+  approvedDeleteProvider,
+  DELETE_PLUGIN_FILE,
+  deleteApplicationProviderFile,
+  isPluginCloudName,
   confirmedWorkflowConclusion,
   DELETE_APP_DISPATCHER_FILE,
   parseGhHttpStatus,
@@ -327,11 +331,20 @@ async function executePreparedDelete(
   const { target, identity, executor, workflows, assertCurrent } = input;
   const { repo } = target;
   const base = `/repos/${repo}`;
-  if (identity.provider !== "azure" && identity.provider !== "aws")
+  if (
+    identity.provider !== "azure" &&
+    identity.provider !== "aws" &&
+    !(
+      isPluginCloudName(identity.provider) &&
+      Object.hasOwn(workflows, DELETE_PLUGIN_FILE)
+    )
+  )
     throw new Error(
       "The approved deployment does not identify a supported provider."
     );
-  if (!Object.hasOwn(workflows, `delete-${identity.provider}.yml`))
+  if (
+    !Object.hasOwn(workflows, deleteApplicationProviderFile(identity.provider))
+  )
     throw new Error("The approved deployment provider is not enabled.");
   // An Azure deployment can still be deleted by the workflows a release
   // before AWS committed, so a protected branch needs no update for it.
@@ -447,6 +460,7 @@ async function executePreparedDelete(
   return dispatchApprovedApplicationDelete({
     target,
     identity,
+    approvedProvider: approvedDeleteProvider(identity.provider),
     force: input.force,
     ref,
     workflowId: registration,

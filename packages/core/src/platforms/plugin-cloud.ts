@@ -1,11 +1,11 @@
 import { getPlatform, PLATFORMS } from "./index.js";
 
 // A cloud that a Radius plugin adds. The Canvas has no code for it: everything
-// here comes from the plugin's description, a file in the repository with the
-// settings of the plugin's cloud.yaml (all but its API specs) and its image.
+// here comes from one file per cloud, which `rad cloud publish` writes from the
+// plugin's cloud.yaml and image, and which ships with the extension.
 
-/** Where a repository keeps the descriptions of the clouds it uses. */
-export const PLUGIN_CLOUDS_DIR = ".radius/clouds";
+/** The folder of the extension with one file per plugin cloud. */
+export const PLUGIN_CLOUDS_DIR = "clouds";
 
 export interface PluginCloudField {
   /** The plugin's own name for the field, such as `projects` or `key`. */
@@ -25,6 +25,14 @@ export interface PluginCloudSignIn {
   fields: readonly PluginCloudField[];
 }
 
+/** The file with a cloud's recipes, in a GitHub repository at one commit. */
+export interface PluginRecipePackSource {
+  /** `owner/name`. */
+  repository: string;
+  path: string;
+  commit: string;
+}
+
 export interface PluginCloud {
   name: string;
   displayName: string;
@@ -33,12 +41,31 @@ export interface PluginCloud {
   /** Where resources go, such as a project and a region. */
   scope: readonly PluginCloudField[];
   signIns: readonly PluginCloudSignIn[];
+  recipePack: PluginRecipePackSource;
 }
 
 // The GitHub environment variable that names an environment's cloud when a
 // plugin adds it. Azure, AWS, and GCP environments have markers of their own,
 // which win.
 export const PLUGIN_CLOUD_VARIABLE = "RADIUS_CLOUD";
+
+// What setup saves on the GitHub environment for the workflows, which have no
+// code for a plugin cloud either. plugin-cloud.sh checks each value.
+export const PLUGIN_CLOUD_IMAGE_VARIABLE = "RADIUS_CLOUD_IMAGE";
+export const PLUGIN_CLOUD_SCOPE_VARIABLE = "RADIUS_CLOUD_SCOPE";
+export const PLUGIN_CLOUD_CREDENTIAL_VARIABLE = "RADIUS_CLOUD_CREDENTIAL";
+export const PLUGIN_CLOUD_FIELDS_VARIABLE = "RADIUS_CLOUD_CREDENTIAL_FIELDS";
+export const PLUGIN_CLOUD_PACK_VARIABLE = "RADIUS_CLOUD_RECIPE_PACK";
+// The address of the cluster the kubeconfig names, so the Canvas can tell two
+// environments on one cluster apart from two clusters. The workflows don't use
+// it.
+export const PLUGIN_CLOUD_CLUSTER_VARIABLE = "RADIUS_CLOUD_CLUSTER";
+export const PLUGIN_CLOUD_KUBECONFIG_SECRET = "RADIUS_CLOUD_KUBECONFIG";
+
+/** The GitHub environment secret that holds one field of a credential. */
+export function pluginCloudFieldSecret(field: string): string {
+  return `RADIUS_CLOUD_FIELD_${field.replaceAll("-", "_").toUpperCase()}`;
+}
 
 export type PluginCloudResult =
   { ok: true; cloud: PluginCloud } | { ok: false; error: string };
@@ -53,7 +80,13 @@ const RESERVED_NAMES: ReadonlySet<string> = new Set([
   "system"
 ]);
 const FIELD_NAME = /^[A-Za-z][A-Za-z0-9_-]*$/;
-const IMAGE_BY_DIGEST = /^[a-z0-9][^\s@]*@sha256:[0-9a-f]{64}$/;
+const IMAGE_BY_DIGEST =
+  /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::[0-9]{2,5})?(?:\/[a-z0-9][a-z0-9._-]*)+@sha256:[0-9a-f]{64}$/;
+const GITHUB_REPOSITORY =
+  /^(?:https:\/\/github\.com\/)?([A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_-][A-Za-z0-9._-]*?)(?:\.git)?$/;
+const PACK_PATH =
+  /^[A-Za-z0-9_-][A-Za-z0-9._-]*(?:\/[A-Za-z0-9_-][A-Za-z0-9._-]*)*\.bicep$/;
+const COMMIT = /^[0-9a-f]{40}$/;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -86,6 +119,8 @@ function parseSignIn(value: unknown): PluginCloudSignIn | string {
     return "each entry in `credentials` needs a kind, such as apiKey";
   const names = fieldNames(value.fields);
   if (!names) return `the credential ${kind} needs a list of fields`;
+  if (new Set(names.map(pluginCloudFieldSecret)).size !== names.length)
+    return `two fields of the credential ${kind} would be saved as the same secret`;
   const jwt = isRecord(value.jwtBearer) ? value.jwtBearer : {};
   const documentField =
     value.auth === "jwtBearer" ? text(jwt.keyField) || "key" : "";
@@ -103,6 +138,16 @@ function parseSignIn(value: unknown): PluginCloudSignIn | string {
       secret: secret.includes(name)
     }))
   };
+}
+
+function parseRecipePackSource(value: unknown): PluginRecipePackSource | null {
+  if (!isRecord(value)) return null;
+  const repository = GITHUB_REPOSITORY.exec(text(value.repository))?.[1];
+  const path = text(value.path);
+  const commit = text(value.commit);
+  return repository && PACK_PATH.test(path) && COMMIT.test(commit) ?
+      { repository, path, commit }
+    : null;
 }
 
 export function parsePluginCloud(value: unknown): PluginCloudResult {
@@ -131,6 +176,11 @@ export function parsePluginCloud(value: unknown): PluginCloudResult {
     if (typeof signIn === "string") return fail(signIn);
     signIns.push(signIn);
   }
+  const recipePack = parseRecipePackSource(value.recipePack);
+  if (!recipePack)
+    return fail(
+      "`recipePack` must name a GitHub repository, the path of a .bicep file, and a 40-character commit"
+    );
   return {
     ok: true,
     cloud: {
@@ -144,7 +194,8 @@ export function parsePluginCloud(value: unknown): PluginCloudResult {
         jsonDocument: false,
         secret: false
       })),
-      signIns
+      signIns,
+      recipePack
     }
   };
 }
@@ -158,4 +209,54 @@ export function isPluginCloudName(name: string): boolean {
 export function pluginCloudOf(variables: Record<string, string>): string {
   const name = variables[PLUGIN_CLOUD_VARIABLE] ?? "";
   return isPluginCloudName(name) ? name : "";
+}
+
+/** The settings a new environment on a plugin cloud needs, but not its secrets. */
+export interface PluginCloudSettings {
+  image: string;
+  /** Pairs of a segment and its value, such as `projects/my-project`. */
+  scope: string;
+  credential: string;
+  fields: readonly string[];
+  recipePack: string;
+}
+
+export type PluginCloudSettingsResult =
+  { ok: true; settings: PluginCloudSettings } | { ok: false; error: string };
+
+// One segment of a cloud scope, which becomes part of a path.
+const SCOPE_VALUE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+/** Checks what a person entered for `cloud`, except the secret values. */
+export function pluginCloudSettings(
+  cloud: PluginCloud,
+  input: { scope: Record<string, unknown>; credential: string }
+): PluginCloudSettingsResult {
+  const signIn = cloud.signIns.find((entry) => entry.kind === input.credential);
+  if (!signIn)
+    return {
+      ok: false,
+      error: `Choose how to sign in to ${cloud.displayName}.`
+    };
+  const segments: string[] = [];
+  for (const field of cloud.scope) {
+    const value = text(input.scope[field.name]);
+    if (!SCOPE_VALUE.test(value))
+      return {
+        ok: false,
+        error: `${field.label} must have only letters, digits, dots, underscores, and hyphens.`
+      };
+    segments.push(field.name, value);
+  }
+  const { repository, path, commit } = cloud.recipePack;
+  return {
+    ok: true,
+    settings: {
+      image: cloud.image,
+      scope: segments.join("/"),
+      credential: signIn.kind,
+      fields: signIn.fields.map((field) => field.name),
+      recipePack: `${repository}//${path}@${commit}`
+    }
+  };
 }

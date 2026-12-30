@@ -99,7 +99,8 @@ ${environmentsPaneMarkup({
   envName,
   ctxRepo,
   deployDefaultBranch,
-  gcpEnabled
+  gcpEnabled,
+  pluginClouds: state.pluginClouds
 })}
 ${credentialsPaneMarkup(
   activeSubtab,

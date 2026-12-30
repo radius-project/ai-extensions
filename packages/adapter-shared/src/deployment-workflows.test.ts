@@ -5,8 +5,10 @@ import {
   DEPLOY_AWS_FILE,
   DEPLOY_DISPATCHER_FILE,
   DEPLOY_GCP_FILE,
+  DEPLOY_PLUGIN_FILE,
   stripAwsDispatcherJob,
   stripGcpDispatcherJob,
+  stripPluginDispatcherJob,
   type WorkflowEnvironmentProvider
 } from "@radius-project/core";
 import {
@@ -16,7 +18,11 @@ import {
 import { deploymentTemplates } from "../test/fixtures/deployment-workflows.js";
 import { workflowsBeforeParameterSecrets } from "../test/fixtures/workflows-before-parameter-secrets.js";
 
-function fixture(includeAws = false, includeGcp = false) {
+function fixture(
+  includeAws = false,
+  includeGcp = false,
+  includePlugins = false
+) {
   const files = new Map<string, string>();
   const ports = {
     readRepositoryFile: vi.fn<DeploymentWorkflowPorts["readRepositoryFile"]>(
@@ -54,7 +60,12 @@ function fixture(includeAws = false, includeGcp = false) {
   return {
     files,
     ports,
-    workflows: createDeploymentWorkflows(includeAws, ports, includeGcp)
+    workflows: createDeploymentWorkflows(
+      includeAws,
+      ports,
+      includeGcp,
+      includePlugins
+    )
   };
 }
 
@@ -778,6 +789,47 @@ describe("deployment workflow production bindings", () => {
       h.workflows.verifyAppFileInput("owner/app", "topic", "dev")
     ).rejects.toThrow(
       `The dispatcher must forward app_file to ${DEPLOY_GCP_FILE}.`
+    );
+  });
+
+  it("publishes one workflow and dispatcher job for every plugin cloud, only while they are on", async () => {
+    const on = fixture(false, false, true);
+    await on.workflows.ensureCurrent(
+      "owner/app",
+      "dev",
+      "fabrikam",
+      on.workflows.files,
+      "topic"
+    );
+    const dispatcher = `topic:.github/workflows/${DEPLOY_DISPATCHER_FILE}`;
+    expect(on.files.has(`topic:.github/workflows/${DEPLOY_PLUGIN_FILE}`)).toBe(
+      true
+    );
+    expect(parse(on.files.get(dispatcher)!).jobs).toHaveProperty("plugin");
+    await expect(
+      on.workflows.verifyAppFileInput("owner/app", "topic", "dev", "fabrikam")
+    ).resolves.toEqual({ parameterSecrets: true });
+
+    // A dispatcher from before plugin clouds still serves other environments.
+    on.files.set(
+      dispatcher,
+      stripPluginDispatcherJob(on.files.get(dispatcher) ?? "")
+    );
+    await expect(
+      on.workflows.verifyAppFileInput("owner/app", "topic", "dev")
+    ).resolves.toEqual({ parameterSecrets: true });
+    on.ports.environmentProvider.mockResolvedValue("fabrikam");
+    await expect(
+      on.workflows.verifyAppFileInput("owner/app", "topic", "dev")
+    ).rejects.toThrow(
+      `The dispatcher must forward app_file to ${DEPLOY_PLUGIN_FILE}.`
+    );
+
+    const off = fixture();
+    expect(off.workflows.files).not.toContain(DEPLOY_PLUGIN_FILE);
+    const generated = await off.workflows.generate("dev", ".radius/app.bicep");
+    expect(parse(generated[DEPLOY_DISPATCHER_FILE]).jobs).not.toHaveProperty(
+      "plugin"
     );
   });
 

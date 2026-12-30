@@ -14,8 +14,16 @@ import {
   isAwsRoleName,
   isAwsSetupNetworkInput,
   isEksClusterName,
-  parseAwsRoleArn
+  isPluginCloudName,
+  parseAwsRoleArn,
+  pluginCloudSettings,
+  type PluginCloudSettings
 } from "@radius-project/core";
+import {
+  kubeconfigServer,
+  readPluginCloudSecrets,
+  type PluginCloudSecretValues
+} from "./plugin-cloud-secrets.js";
 import type {
   CreateOperationDependencies,
   OperationRecord
@@ -56,7 +64,8 @@ export function createSetupStartService(dependencies: SetupStartDependencies) {
     const repo = String(data.repo || "");
     const environment = String(data.environment || data.name || "dev").trim();
     const provider =
-      data.provider === "aws" || data.provider === "gcp" ?
+      data.provider === "aws" || data.provider === "gcp" ? data.provider
+      : typeof data.provider === "string" && isPluginCloudName(data.provider) ?
         data.provider
       : "azure";
     const gcp = dependencies.gcp ?? { enabled: false, fake: false };
@@ -84,6 +93,16 @@ export function createSetupStartService(dependencies: SetupStartDependencies) {
         code: "provider-unsupported"
       });
     }
+    const pluginCloud =
+      isPluginCloudName(provider) ?
+        ((await dependencies.pluginClouds?.find(provider)) ?? null)
+      : null;
+    if (isPluginCloudName(provider) && !pluginCloud) {
+      return result(400, {
+        error: `Radius Canvas doesn't know the cloud "${provider}". "${environment}" was not created.`,
+        code: "provider-unsupported"
+      });
+    }
     const namespace =
       (
         data.namespace === undefined ||
@@ -101,6 +120,11 @@ export function createSetupStartService(dependencies: SetupStartDependencies) {
         code: "invalid-kubernetes-namespace"
       });
     }
+    let plugin: {
+      settings: PluginCloudSettings;
+      secrets: PluginCloudSecretValues;
+      cluster: string;
+    } | null = null;
     if (provider === "azure") {
       if (
         !dependencies.isResourceGroupName(String(data.resourceGroup || "")) ||
@@ -131,6 +155,31 @@ export function createSetupStartService(dependencies: SetupStartDependencies) {
           code: "invalid-cluster-resource-group"
         });
       }
+    } else if (pluginCloud) {
+      const credential = String(data.credential || "");
+      const scope =
+        typeof data.scope === "object" && data.scope !== null ?
+          Object.fromEntries(Object.entries(data.scope))
+        : {};
+      const settings = pluginCloudSettings(pluginCloud, { scope, credential });
+      const secrets =
+        settings.ok ?
+          readPluginCloudSecrets(pluginCloud, credential, data)
+        : settings;
+      if (!settings.ok || !secrets.ok) {
+        return result(400, {
+          error:
+            !settings.ok ? settings.error
+            : !secrets.ok ? secrets.error
+            : "",
+          code: "invalid-plugin-cloud-input"
+        });
+      }
+      plugin = {
+        settings: settings.settings,
+        secrets: secrets.values,
+        cluster: kubeconfigServer(String(data.kubeconfig))
+      };
     } else if (provider === "gcp") {
       if (
         !isGcpProjectId(data.projectId) ||
@@ -238,7 +287,7 @@ export function createSetupStartService(dependencies: SetupStartDependencies) {
               String(data.gkeLocation || ""),
               String(data.gkeCluster || "")
             )
-          : data.cluster || "",
+          : (plugin?.cluster ?? (data.cluster || "")),
         namespace,
         profileName: data.profileName || "",
         branch: data.branch || "",
@@ -269,6 +318,8 @@ export function createSetupStartService(dependencies: SetupStartDependencies) {
             bucketPrefix: gcpBucketPrefix(String(data.projectId), environment)
           }
         : {}),
+        // Never the key or the kubeconfig: this is saved to a file.
+        ...(plugin ? { pluginCloud: plugin.settings } : {}),
         origin: data.origin || null,
         resumeTarget: data.resumeTarget || null,
         resumeBranch: data.resumeBranch || null,
@@ -362,6 +413,8 @@ export function createSetupStartService(dependencies: SetupStartDependencies) {
           code: "operation-registration-persist-failed"
         });
       }
+      if (plugin)
+        dependencies.pluginCloudSecrets?.hold(op.operationId, plugin.secrets);
       selection.commit();
       selectionCommitted = true;
       const statusUrl = `/api/operations/${encodeURIComponent(op.operationId)}`;
@@ -377,6 +430,7 @@ export function createSetupStartService(dependencies: SetupStartDependencies) {
         // The 202 is already on the wire and cannot be recalled, but the record can
         // be moved to a terminal state and persisted so the failure is observable
         // through the same status endpoint the client is already polling.
+        dependencies.pluginCloudSecrets?.drop(op.operationId);
         await finishSchedulingFailure(
           op,
           input.instanceId,

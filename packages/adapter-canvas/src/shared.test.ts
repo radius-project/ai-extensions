@@ -182,6 +182,24 @@ describe("credential profiles", () => {
     ).toBe("aws");
   });
 
+  it("keeps where a plugin cloud's resources go, and nothing else it is sent", () => {
+    const saved = saveCredentialProfile(REPO, {
+      name: "d",
+      provider: "fabrikam",
+      scope: { projects: "demo" },
+      credential: "apiKey",
+      ...{ secrets: { key: "NOT-A-REAL-KEY" } }
+    });
+    expect(saved).toMatchObject({
+      provider: "fabrikam",
+      scope: { projects: "demo" },
+      credential: "apiKey"
+    });
+    expect(JSON.stringify(listCredentialProfiles(REPO))).not.toContain(
+      "NOT-A-REAL-KEY"
+    );
+  });
+
   it("deletes a profile by name", () => {
     saveCredentialProfile(REPO, { name: "gone", provider: "aws" });
     expect(deleteCredentialProfile(REPO, "gone")).toBe(true);

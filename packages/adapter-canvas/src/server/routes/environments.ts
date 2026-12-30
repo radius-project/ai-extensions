@@ -142,7 +142,8 @@ export async function handleDeleteEnvironment(
         repo,
         environment: envName,
         awsEnabled: dependencies.awsEnabled,
-        gcpEnabled: dependencies.gcpEnabled === true
+        gcpEnabled: dependencies.gcpEnabled === true,
+        pluginCloudsEnabled: dependencies.pluginCloudsEnabled === true
       },
       {
         activeDeleteOperation: (repo, environment) =>

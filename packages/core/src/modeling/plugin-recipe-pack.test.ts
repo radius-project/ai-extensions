@@ -1,7 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   fetchPluginRecipePack,
-  pluginRecipePackPath,
   type RecipeTemplateReader
 } from "./plugin-recipe-pack.js";
 
@@ -129,11 +128,5 @@ describe("fetchPluginRecipePack", () => {
 
     const empty = read(["Radius.Messaging/queues"], async () => ({}));
     expect((await empty.recipes)[0].concreteResources).toEqual([]);
-  });
-
-  it("looks for the pack where the deploy workflows look for a cloud's pack", () => {
-    expect(pluginRecipePackPath("fabrikam")).toBe(
-      ".radius/custom-recipe-pack-fabrikam.bicep"
-    );
   });
 });

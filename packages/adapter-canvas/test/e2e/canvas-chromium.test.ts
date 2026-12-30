@@ -6541,157 +6541,195 @@ test.describe("Radius Canvas in Chromium", () => {
     ).toBe(false);
   });
 
-  test("takes a cloud it has no code for from its plugin's file to the form and the graph @safety", async ({
-    page,
-    canvas
-  }) => {
-    const clouds = path.join(canvas.workspacePath, ".radius", "clouds");
-    await fs.mkdir(clouds, { recursive: true });
-    await fs.writeFile(
-      path.join(clouds, "fabrikam.yaml"),
-      fabrikamDescription()
-    );
-    await gotoCanvas(page, canvas, "environment");
-    await page.locator("#new-env-btn").click();
-    await page.locator("#env-profile-button").click();
-    await page.locator("#env-create-profile-link").click();
-    await page.getByLabel("Provider").selectOption({ label: "Fabrikam" });
-    const panel = page.locator("#cred-panel-plugin-fabrikam");
-    await expect(panel.getByLabel("Project")).toBeVisible();
-    await expect(panel.getByLabel("Region")).toBeVisible();
-    await expect(page.getByLabel("Tenant ID")).toBeHidden();
-    const key = panel.getByLabel("Key");
-    await expect(key).toHaveAttribute("type", "password");
-    await key.fill("not-a-real-key");
-    await expect(page.locator("#save-cred-btn")).toBeDisabled();
-    await expectNoWcagViolations(page);
+  test.describe("with a cloud from a plugin", () => {
+    test.use({ pluginCloudFiles: { "fabrikam.yaml": fabrikamDescription() } });
 
-    // Nothing sends the key, and leaving its panel forgets it.
-    await page.getByLabel("Provider").selectOption("azure");
-    await page.getByLabel("Provider").selectOption("fabrikam");
-    await expect(key).toHaveValue("");
-    expect(JSON.stringify(canvas.requests)).not.toContain("not-a-real-key");
+    test("creates an environment on a cloud it has no code for, and keeps no copy of the key @safety", async ({
+      page,
+      canvas
+    }) => {
+      const key = "NOT-A-REAL-KEY-4417";
+      const kubeconfig = `clusters: [{name: apps, cluster: {server: "https://apps.fabrikam.example:6443"}}]
+users: [{name: deploy, user: {token: NOT-A-REAL-TOKEN-4417}}]
+`;
+      await gotoCanvas(page, canvas, "environment");
+      await page.locator("#new-env-btn").click();
+      await page.locator("#env-profile-button").click();
+      await page.locator("#env-create-profile-link").click();
+      await page.getByLabel("Provider").selectOption({ label: "Fabrikam" });
+      const profile = page.locator("#cred-panel-plugin-fabrikam");
+      await expect(page.getByLabel("Tenant ID")).toBeHidden();
+      await expect(profile.locator('input[type="password"]')).toHaveCount(0);
+      await page.getByLabel("Profile Name").fill("fabrikam-dev");
+      await profile.getByLabel("Project").fill("demo");
+      await profile.getByLabel("Region").fill("region-1");
+      await expectNoWcagViolations(page);
+      await page.locator("#save-cred-btn").click();
 
-    // What `rad app graph` answers for an app that uses the cloud's own types,
-    // once Radius names a resource by its alias.
-    const graph = await fs.readFile(
-      new URL("../fixtures/app-graph-plugin-cloud.json", import.meta.url),
-      "utf8"
-    );
-    const scenario = defaultFakeCliScenario();
-    for (const command of scenario.commands)
-      if (command.tool === "rad" && command.argsPrefix?.[1] === "graph")
-        command.writeFiles = [{ path: "app-graph.json", content: graph }];
-    await canvas.setScenario(scenario);
-    await gotoCanvas(page, canvas, "graph");
-    await expect(page.locator(".rad-node__title")).toHaveText([
-      "events",
-      "photos",
-      "web"
-    ]);
-    await expect(page.locator(".rad-node__type")).toHaveText([
-      "Queue/Topic",
-      "Storage/Bucket",
-      "Compute/containers"
-    ]);
-    await expect(page.locator(".react-flow__edge")).toHaveCount(2);
-  });
+      await expect(page.locator("#env-profile-value")).toHaveText(
+        "fabrikam-dev (Fabrikam)"
+      );
+      await expect(page.locator("#env-trust-desc")).toContainText(
+        "GitHub keeps as a secret on the environment"
+      );
+      const environment = page.locator("#panel-plugin-fabrikam");
+      await expect(environment).toContainText(
+        "saves the key and the kubeconfig as secrets on this environment in GitHub"
+      );
+      await expect(
+        environment.getByLabel("Key", { exact: true })
+      ).toHaveAttribute("type", "password");
+      await page.locator("#env-name-input").fill("fabrikam-dev");
+      await environment.getByLabel("Key", { exact: true }).fill(key);
+      await environment.getByLabel("Kubeconfig").fill(kubeconfig);
+      await environment.getByLabel("Namespace").fill("shop");
+      await expectNoWcagViolations(page);
 
-  test("plans an app on a plugin's cloud from the repository's published recipe, and doesn't offer to deploy it @safety", async ({
-    page,
-    canvas
-  }) => {
-    // A registry with the one recipe the pack names.
-    const template = JSON.stringify({
-      $schema:
-        "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
-      resources: { bucket: { type: "Fabrikam.Storage/Bucket@v1" } }
-    });
-    const digest = `sha256:${createHash("sha256").update(template).digest("hex")}`;
-    const manifest = JSON.stringify({
-      schemaVersion: 2,
-      layers: [
-        {
-          mediaType: "application/vnd.ms.bicep.module.layer.v1+json",
-          digest,
-          size: Buffer.byteLength(template)
+      let saved: unknown;
+      const settled = new Promise<void>((resolve) => {
+        canvas.setEnvironmentOperationRunner(async (operationId) => {
+          const ops = await import("../../src/operations.js");
+          const operation = ops.operations.get(operationId);
+          if (!operation) throw new Error("The setup has no operation.");
+          saved = structuredClone(operation);
+          ops.finish(operation, "succeeded");
+          resolve();
+        });
+      });
+      await page.locator("#deploy-btn").click();
+      await settled;
+      expect(saved).toMatchObject({
+        provider: "fabrikam",
+        environment: "fabrikam-dev",
+        request: {
+          environment: {
+            cluster: "apps.fabrikam.example:6443",
+            namespace: "shop",
+            pluginCloud: {
+              scope: "projects/demo/regions/region-1",
+              credential: "apiKey",
+              fields: ["key"]
+            }
+          }
         }
-      ]
+      });
+      expect(JSON.stringify(saved)).not.toContain("NOT-A-REAL");
+
+      // The page forgets them, and no file the Canvas can write has them.
+      await expect(environment.getByLabel("Key", { exact: true })).toHaveValue(
+        ""
+      );
+      await expect(environment.getByLabel("Kubeconfig")).toHaveValue("");
+      for (const entry of await fs.readdir(canvas.rootDir, {
+        recursive: true,
+        withFileTypes: true
+      }))
+        if (entry.isFile())
+          expect(
+            (
+              await fs.readFile(path.join(entry.parentPath, entry.name), "utf8")
+            ).includes("NOT-A-REAL"),
+            entry.name
+          ).toBe(false);
     });
-    const registry = createServer((request, response) => {
-      const answers: Record<string, string> = {
-        "/v2/recipes/objectstorage/manifests/1.0.0": manifest,
-        [`/v2/recipes/objectstorage/blobs/${digest}`]: template
-      };
-      const answer = answers[request.url ?? ""];
-      response.writeHead(answer ? 200 : 404);
-      response.end(answer);
-    });
-    await new Promise<void>((resolve) =>
-      registry.listen(0, "127.0.0.1", resolve)
-    );
-    try {
-      const address = registry.address();
-      if (!address || typeof address === "string")
-        throw new Error("The registry has no port.");
-      await fs.writeFile(
-        path.join(
-          canvas.workspacePath,
-          ".radius",
-          "custom-recipe-pack-fabrikam.bicep"
-        ),
-        `      'Radius.Storage/objectStorage': {
+
+    test("plans an app from the cloud's published recipe @safety", async ({
+      page,
+      canvas
+    }) => {
+      // A registry with the one recipe the pack names.
+      const template = JSON.stringify({
+        $schema:
+          "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+        resources: { bucket: { type: "Fabrikam.Storage/Bucket@v1" } }
+      });
+      const digest = `sha256:${createHash("sha256").update(template).digest("hex")}`;
+      const manifest = JSON.stringify({
+        schemaVersion: 2,
+        layers: [
+          {
+            mediaType: "application/vnd.ms.bicep.module.layer.v1+json",
+            digest,
+            size: Buffer.byteLength(template)
+          }
+        ]
+      });
+      const registry = createServer((request, response) => {
+        const answers: Record<string, string> = {
+          "/v2/recipes/objectstorage/manifests/1.0.0": manifest,
+          [`/v2/recipes/objectstorage/blobs/${digest}`]: template
+        };
+        const answer = answers[request.url ?? ""];
+        response.writeHead(answer ? 200 : 404);
+        response.end(answer);
+      });
+      await new Promise<void>((resolve) =>
+        registry.listen(0, "127.0.0.1", resolve)
+      );
+      try {
+        const address = registry.address();
+        if (!address || typeof address === "string")
+          throw new Error("The registry has no port.");
+        const scenario = defaultFakeCliScenario();
+        for (const command of scenario.commands) {
+          if (command.stdout?.startsWith("RADIUS_MANAGED\ttrue"))
+            command.stdout = "RADIUS_MANAGED\ttrue\nRADIUS_CLOUD\tfabrikam";
+          if (command.tool === "rad" && command.argsPrefix?.[1] === "graph")
+            command.writeFiles = [
+              {
+                path: "app-graph.json",
+                content: JSON.stringify({
+                  resources: [
+                    {
+                      id: "/planes/radius/local/resourcegroups/default/providers/Radius.Storage/objectStorage/uploads",
+                      name: "uploads",
+                      type: "Radius.Storage/objectStorage",
+                      diffHash: `sha256:${"0".repeat(64)}`,
+                      connections: [],
+                      outputResources: []
+                    }
+                  ]
+                })
+              }
+            ];
+        }
+        const pack = `      'Radius.Storage/objectStorage': {
         kind: 'bicep'
         source: '127.0.0.1:${address.port}/recipes/objectstorage:1.0.0'
         plainHttp: true
       }
-`
-      );
-      const scenario = defaultFakeCliScenario();
-      for (const command of scenario.commands) {
-        if (command.stdout?.startsWith("RADIUS_MANAGED\ttrue"))
-          command.stdout = "RADIUS_MANAGED\ttrue\nRADIUS_CLOUD\tfabrikam";
-        if (command.tool === "rad" && command.argsPrefix?.[1] === "graph")
-          command.writeFiles = [
-            {
-              path: "app-graph.json",
-              content: JSON.stringify({
-                resources: [
-                  {
-                    id: "/planes/radius/local/resourcegroups/default/providers/Radius.Storage/objectStorage/uploads",
-                    name: "uploads",
-                    type: "Radius.Storage/objectStorage",
-                    diffHash: `sha256:${"0".repeat(64)}`,
-                    connections: [],
-                    outputResources: []
-                  }
-                ]
-              })
-            }
-          ];
+`;
+        scenario.commands.unshift({
+          tool: "gh",
+          argsPrefix: [
+            "api",
+            "/repos/fabrikam/recipes/contents/packs/fabrikam.bicep?ref=4f1c0d2e7b9a5c3d8e6f1a2b3c4d5e6f7a8b9c0d"
+          ],
+          stdout: JSON.stringify({
+            content: Buffer.from(pack).toString("base64"),
+            encoding: "base64",
+            size: Buffer.byteLength(pack)
+          })
+        });
+        await canvas.setScenario(scenario);
+        await canvas.seedState({
+          ...baseCanvasState(canvas.workspacePath),
+          plannedResources: undefined
+        });
+        await gotoCanvas(page, canvas, "planned");
+        await page
+          .getByLabel("Environment", { exact: true })
+          .selectOption({ value: "fixture-environment" });
+        await expect(page.locator(".rad-node__title")).toHaveText(["uploads"]);
+        await expect(page.locator(".rad-node__type")).toHaveText([
+          "Fabrikam.Storage/Bucket"
+        ]);
+        await expect(page.locator("#plan-btn")).toBeEnabled();
+        await expectNoWcagViolations(page);
+      } finally {
+        registry.close();
       }
-      await canvas.setScenario(scenario);
-      await canvas.seedState({
-        ...baseCanvasState(canvas.workspacePath),
-        plannedResources: undefined
-      });
-      await gotoCanvas(page, canvas, "planned");
-      await page
-        .getByLabel("Environment", { exact: true })
-        .selectOption({ label: "fixture-environment (plan only)" });
-
-      await expect(page.locator(".rad-node__title")).toHaveText(["uploads"]);
-      await expect(page.locator(".rad-node__type")).toHaveText([
-        "Fabrikam.Storage/Bucket"
-      ]);
-      await expect(page.locator("#plan-btn")).toBeDisabled();
-      await expect(page.locator("#planned-subtitle-hint")).toContainText(
-        "is on a cloud the Canvas can only plan for"
-      );
-      await expectNoWcagViolations(page);
-    } finally {
-      registry.close();
-    }
+    });
   });
 
   test.describe("with the AWS developer switch on", () => {

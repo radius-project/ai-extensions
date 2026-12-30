@@ -322,6 +322,10 @@ export async function configureSetupEnvironment(
           awsCredential: () => ports.awsCredential(),
           optionalString: (value) => ports.optionalString(value),
           setEnvironmentVariable,
+          writeEnvironmentSecrets: () => {
+            assertSetupExecutionActive(ports.isExecutionStopped);
+            return ports.writeEnvironmentSecrets({ targetRepo, envName });
+          },
           report: (event) =>
             ports.report({ kind: "provider-configuration", event })
         })

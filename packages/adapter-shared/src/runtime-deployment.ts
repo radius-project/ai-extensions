@@ -47,6 +47,8 @@ export interface DeploymentRuntimePorts extends DeploymentOwnerPorts {
   awsEnabled: boolean;
   // Off unless the composition root turns GCP on.
   gcpEnabled?: boolean;
+  // The same for the clouds that Radius plugins add.
+  pluginCloudsEnabled?: boolean;
   resolveDefaultBranch(repo: string): Promise<string>;
   normalizeAppFile(path: string): string;
   resolveDeployment(
@@ -183,6 +185,7 @@ export function createDeploymentRuntime(ports: DeploymentRuntimePorts) {
         workspace: context.workspace,
         awsEnabled: ports.awsEnabled,
         gcpEnabled: ports.gcpEnabled === true,
+        pluginCloudsEnabled: ports.pluginCloudsEnabled === true,
         normalizeAppFile: ports.normalizeAppFile
       };
       resolved = resolveDeploymentTarget(input, options);

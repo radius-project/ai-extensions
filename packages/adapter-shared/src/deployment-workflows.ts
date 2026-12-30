@@ -3,7 +3,9 @@ import {
   DEPLOY_AZURE_FILE,
   DEPLOY_DISPATCHER_FILE,
   DEPLOY_GCP_FILE,
+  DEPLOY_PLUGIN_FILE,
   deployWorkflowFiles,
+  isPluginCloudName,
   requireCurrentAwsWorkflows,
   synchronizeWorkflowCandidates,
   type WorkflowCandidate,
@@ -83,22 +85,26 @@ function readsParameterSecrets(steps: readonly unknown[], index: number) {
 const errorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
-// The deploy workflows of clouds behind a switch, by the provider that runs them.
-const SWITCHED_DEPLOY_FILES: Readonly<Record<string, "aws" | "gcp">> = {
-  [DEPLOY_AWS_FILE]: "aws",
-  [DEPLOY_GCP_FILE]: "gcp"
+// The deploy workflows of clouds behind a switch, by the providers that run them.
+const SWITCHED_DEPLOY_FILES: Readonly<
+  Record<string, (provider: string) => boolean>
+> = {
+  [DEPLOY_AWS_FILE]: (provider) => provider === "aws",
+  [DEPLOY_GCP_FILE]: (provider) => provider === "gcp",
+  [DEPLOY_PLUGIN_FILE]: isPluginCloudName
 };
 
 export function createDeploymentWorkflows(
   includeAws: boolean,
   ports: DeploymentWorkflowPorts,
-  includeGcp = false
+  includeGcp = false,
+  includePlugins = false
 ) {
   const generate = createDeploymentTemplates(ports);
-  const files = deployWorkflowFiles(includeAws, includeGcp);
+  const files = deployWorkflowFiles(includeAws, includeGcp, includePlugins);
   const routesTo = (jobs: Record<string, unknown>[], file: string) =>
     jobs.filter((job) => job.uses === `./.github/workflows/${file}`);
-  // A dispatcher committed before AWS or GCP has no job for it. It still
+  // A dispatcher committed before one of these clouds has no job for it. It still
   // deploys Azure, so a branch that declined the update keeps working until an
   // environment saved for that cloud needs the job.
   // A known deploy provider stands in for the environment's saved one.
@@ -109,12 +115,11 @@ export function createDeploymentWorkflows(
     environment: string,
     provider = ""
   ) => {
-    const cloud = SWITCHED_DEPLOY_FILES[file];
+    const runsOn = SWITCHED_DEPLOY_FILES[file];
     return (
-      cloud !== undefined &&
+      runsOn !== undefined &&
       !routesTo(dispatcherJobs, file).length &&
-      (provider || (await ports.environmentProvider(repo, environment))) !==
-        cloud
+      !runsOn(provider || (await ports.environmentProvider(repo, environment)))
     );
   };
   const jobsOf = (workflow: Record<string, unknown>) =>
@@ -179,12 +184,14 @@ export function createDeploymentWorkflows(
         "string"
     )
       throw new Error(correlationError);
-    // AWS and GCP deploys send expected_provider, and GitHub rejects an input
-    // the dispatcher doesn't declare. Azure deploys don't send it, so a
+    // Every deploy but Azure's sends expected_provider, and GitHub rejects an
+    // input the dispatcher doesn't declare. Azure deploys don't send it, so a
     // dispatcher from before the input still deploys Azure.
     const providerInput = dispatchInputs.expected_provider;
+    const switched =
+      provider === "aws" || provider === "gcp" || isPluginCloudName(provider);
     if (
-      (provider === "aws" || provider === "gcp") &&
+      switched &&
       !(
         typeof providerInput === "object" &&
         providerInput !== null &&
@@ -193,7 +200,7 @@ export function createDeploymentWorkflows(
       )
     )
       throw new Error(
-        `The dispatcher must accept the string expected_provider input to deploy to ${provider === "gcp" ? "GCP" : "AWS"}. Update the Radius workflows.`
+        `The dispatcher must accept the string expected_provider input to deploy to ${provider === "aws" || provider === "gcp" ? provider.toUpperCase() : provider}. Update the Radius workflows.`
       );
     const jobs = jobsOf(dispatcher);
     for (const file of files.slice(1)) {
@@ -289,14 +296,19 @@ export function createDeploymentWorkflows(
       aws: DEPLOY_AWS_FILE,
       gcp: DEPLOY_GCP_FILE
     };
-    if (provider === "aws" || provider === "gcp")
-      return { parameterSecrets: reads.get(providerFile[provider]) === true };
+    if (switched)
+      return {
+        parameterSecrets:
+          reads.get(providerFile[provider] ?? DEPLOY_PLUGIN_FILE) === true
+      };
     const environmentProvider = await ports
       .environmentProvider(repo, environment)
       .catch(() => null);
     if (environmentProvider)
       return {
-        parameterSecrets: reads.get(providerFile[environmentProvider]) === true
+        parameterSecrets:
+          reads.get(providerFile[environmentProvider] ?? DEPLOY_PLUGIN_FILE) ===
+          true
       };
     // Guessing could store the values in a format that stays after the
     // read recovers.
@@ -334,8 +346,8 @@ export function createDeploymentWorkflows(
       })
     );
     let missing = files.filter((_, index) => !presence[index]);
-    // GitHub validates every workflow the dispatcher calls, so an AWS or GCP
-    // file is needed when the dispatcher is published here or already calls
+    // GitHub validates every workflow the dispatcher calls, so a switched
+    // cloud's file is needed when the dispatcher is published here or already calls
     // it. When unsure, publish it: a refused write only warns.
     for (const file of Object.keys(SWITCHED_DEPLOY_FILES)) {
       if (!missing.includes(file) || missing.includes(DEPLOY_DISPATCHER_FILE))
@@ -362,7 +374,8 @@ export function createDeploymentWorkflows(
     );
     const generated = await generate(environment, ".radius/app.bicep", {
       includeAws,
-      includeGcp
+      includeGcp,
+      includePlugins
     });
     // Providers first: GitHub rejects a dispatcher that references a missing
     // provider, so a failed provider commit must stop before the dispatcher.
@@ -418,7 +431,8 @@ export function createDeploymentWorkflows(
       ];
       const generated = await generate(environment, ".radius/app.bicep", {
         includeAws,
-        includeGcp
+        includeGcp,
+        includePlugins
       });
       const selected = new Set(only.map((file) => file.split("/").pop()));
       const candidates = new Map<string, WorkflowCandidate[]>();
@@ -472,7 +486,8 @@ export function createDeploymentWorkflows(
           templates: () =>
             generate(environment, ".radius/app.bicep", {
               includeAws,
-              includeGcp
+              includeGcp,
+              includePlugins
             }),
           readFile: (path, branch) => ports.readFile(repo, path, branch),
           errorMessage

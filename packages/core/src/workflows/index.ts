@@ -1,7 +1,8 @@
 export {
   generateVerifyWorkflow,
   verifyTemplateFile,
-  VERIFY_GCP_FILE
+  VERIFY_GCP_FILE,
+  VERIFY_PLUGIN_FILE
 } from "./verify.js";
 export { AWS_BICEP_TYPES, AWS_RADIUS_TYPES } from "./aws-radius-release.js";
 export {
@@ -12,7 +13,8 @@ export {
   DEPLOY_DISPATCHER_FILE,
   DEPLOY_AZURE_FILE,
   DEPLOY_AWS_FILE,
-  DEPLOY_GCP_FILE
+  DEPLOY_GCP_FILE,
+  DEPLOY_PLUGIN_FILE
 } from "./deploy.js";
 export type {
   DeployWorkflowFiles,
@@ -25,6 +27,8 @@ export {
   stateRegistryForEnvironment
 } from "./state.js";
 export {
+  approvedDeleteProvider,
+  deleteApplicationProviderFile,
   generateDeleteWorkflow,
   DELETE_RADIUS_REF,
   DELETE_APP_DISPATCHER_FILE,
@@ -35,7 +39,9 @@ export {
   DELETE_AZURE_FILE,
   DELETE_AWS_FILE,
   DELETE_GCP_FILE,
-  DELETE_ENV_GCP_FILE
+  DELETE_ENV_GCP_FILE,
+  DELETE_PLUGIN_FILE,
+  DELETE_ENV_PLUGIN_FILE
 } from "./delete.js";
 export type { DeleteWorkflowFiles } from "./delete.js";
 export {

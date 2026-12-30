@@ -1,4 +1,4 @@
-import type { CloudProvider } from "./platforms/types.js";
+import { isPluginCloudName } from "./platforms/plugin-cloud.js";
 import {
   pendingRunRefusal,
   type DeploymentApplicationIdentity
@@ -40,7 +40,7 @@ export type EnvironmentDeleteAdmission<Operation> =
   | { kind: "provider-unsupported"; provider: string }
   | {
       kind: "admitted";
-      provider: CloudProvider;
+      provider: string;
       target: EnvironmentDeleteTarget;
     };
 
@@ -51,6 +51,8 @@ export async function admitEnvironmentDelete<Operation>(
     awsEnabled: boolean;
     // Off unless the composition root turns GCP on.
     gcpEnabled?: boolean;
+    // The same for the clouds that Radius plugins add.
+    pluginCloudsEnabled?: boolean;
   },
   ports: {
     activeDeleteOperation(repo: string, environment: string): Operation | null;
@@ -97,6 +99,7 @@ async function admitUnclaimed<Operation>(
     environment: string;
     awsEnabled: boolean;
     gcpEnabled?: boolean;
+    pluginCloudsEnabled?: boolean;
   },
   ports: {
     readActiveDeployment(
@@ -149,7 +152,8 @@ async function admitUnclaimed<Operation>(
   if (
     provider === "azure" ||
     (provider === "aws" && awsEnabled) ||
-    (provider === "gcp" && input.gcpEnabled === true)
+    (provider === "gcp" && input.gcpEnabled === true) ||
+    (isPluginCloudName(provider) && input.pluginCloudsEnabled === true)
   ) {
     return { kind: "admitted", provider, target };
   }

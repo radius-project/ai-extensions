@@ -373,7 +373,7 @@ describe("credential profile parsing and markup", () => {
     expect(markup).toContain(
       'disabled title="This credential provider is not supported"'
     );
-    expect(markup).toContain("future-cloud");
+    expect(markup).toContain("Future-cloud");
   });
 });
 
@@ -1910,85 +1910,84 @@ describe("AWS verification", () => {
 });
 
 describe("a cloud from a plugin", () => {
-  // The panel credentialFormMarkup renders for a cloud with two sign-ins.
+  // The panel pluginProfilePanelMarkup renders.
   function pluginPage() {
     const panel = createFakeElement("cred-panel-plugin-fabrikam");
     panel.setAttribute("data-plugin-cloud", "fabrikam");
     panel.style.display = "none";
-    const key = createFakeInput("plugin-fabrikam-apiKey-key");
-    const choice = createFakeSelect("plugin-fabrikam-sign-in");
-    const signIns = ["apiKey", "accessToken"].map((kind) => {
-      const group = createFakeElement(`sign-in-${kind}`);
-      group.setAttribute("data-plugin-cloud-sign-in", kind);
-      return group;
-    });
+    const project = createFakeInput("plugin-fabrikam-projects");
+    project.setAttribute("data-plugin-cloud-scope", "projects");
+    const signIn = createFakeSelect("plugin-fabrikam-sign-in");
     const page = renderPage("octo/app", false, false, (browser) => {
       browser.document.addSelectorAll("[data-plugin-cloud]", [panel]);
-      browser.document.addSelectorAll("[data-plugin-cloud-field]", [key]);
       browser.net.handle(`${GITHUB_IDENTITY_PATH}?fresh=1`, () =>
-        jsonResponse({ actingLogin: "octocat", actingHasPackages: true })
+        jsonResponse({
+          actingLogin: "octocat",
+          actingHasPackages: true,
+          packagesLogin: "octocat",
+          packagesHasWrite: true
+        })
       );
       browser.net.handle(`${CREDENTIAL_PROFILES_PATH}?repo=octo%2Fapp`, () =>
-        jsonResponse({ profiles: [] })
+        jsonResponse({
+          profiles: [{ name: "fabrikam-dev", provider: "fabrikam" }]
+        })
       );
-      panel.matches.set("[data-plugin-cloud-sign-in-choice]", [choice]);
-      panel.matches.set("[data-plugin-cloud-sign-in]", signIns);
+      panel.matches.set("[data-plugin-cloud-scope]", [project]);
+      panel.matches.set("[data-plugin-cloud-sign-in]", [signIn]);
     });
     const choose = (provider: string): void => {
       page.elements.credProviderSelect.value = provider;
       page.elements.credProviderSelect.dispatch("change");
     };
-    return { ...page, panel, key, choice, signIns, choose };
+    return { ...page, panel, project, signIn, choose };
   }
 
-  it("shows only its own panel, and can't be saved", async () => {
+  it("shows only its own panel, and needs no verification to save", async () => {
     const page = pluginPage();
     page.elements.newCredBtn.dispatch("click");
     await flushPromises();
+    expect(page.elements.saveCredBtn.disabled).toBe(true);
     page.choose("fabrikam");
     expect(page.panel.style.display).toBe("");
     expect(page.elements.credPanelAzure.style.display).toBe("none");
     expect(page.elements.credPanelAws.style.display).toBe("none");
     expect(page.elements.credVerifyHint.style.display).toBe("none");
-    expect(page.elements.saveCredBtn.disabled).toBe(true);
+    expect(page.elements.saveCredBtn.disabled).toBe(false);
 
     page.choose("azure");
     expect(page.panel.style.display).toBe("none");
     expect(page.elements.credPanelAzure.style.display).toBe("");
     expect(page.elements.credVerifyHint.style.display).toBe("");
+    expect(page.elements.saveCredBtn.disabled).toBe(true);
   });
 
-  it("shows the fields of the chosen sign-in", () => {
-    const page = pluginPage();
-    page.choice.value = "accessToken";
-    page.choice.dispatch("change");
-    expect(page.signIns.map((group) => group.style.display)).toEqual([
-      "none",
-      ""
-    ]);
-  });
-
-  it.each([
-    ["another provider is chosen", "azure"],
-    ["the form is left", "cancel"]
-  ])("forgets the key when %s", async (_case, action) => {
+  it("saves where resources go and how to sign in, and offers the profile", async () => {
     const page = pluginPage();
     page.elements.newCredBtn.dispatch("click");
-    page.choose("fabrikam");
-    page.key.value = "a-key";
-    if (action === "cancel") page.elements.cancelCredBtn.dispatch("click");
-    else page.choose(action);
     await flushPromises();
-    expect(page.key.value).toBe("");
-  });
-
-  it("forgets the key when the wizard's form is cancelled", () => {
-    const page = pluginPage();
-    page.controller.startWizardCreation();
     page.choose("fabrikam");
-    page.key.value = "a-key";
-    page.elements.cancelCredBtn.dispatch("click");
-    expect(page.key.value).toBe("");
+    page.elements.credNameInput.value = "fabrikam-dev";
+    page.project.value = " demo ";
+    page.signIn.value = "apiKey";
+    let saved: unknown;
+    page.browser.net.handle(CREDENTIAL_SAVE_PATH, (init) => {
+      saved = JSON.parse(String(init?.body));
+      return jsonResponse({});
+    });
+    page.elements.saveCredBtn.dispatch("click");
+    await flushPromises();
+    expect(saved).toEqual({
+      repo: "octo/app",
+      name: "fabrikam-dev",
+      provider: "fabrikam",
+      user: "",
+      scope: { projects: "demo" },
+      credential: "apiKey"
+    });
+    expect(page.elements.credTableBody.innerHTML).toContain(
+      'js-cred-createenv" data-name="fabrikam-dev"'
+    );
   });
 });
 

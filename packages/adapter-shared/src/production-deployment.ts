@@ -56,6 +56,8 @@ export interface ProductionDeploymentPorts {
   awsEnabled: boolean;
   // Off unless the composition root turns GCP on.
   gcpEnabled?: boolean;
+  // The same for the clouds that Radius plugins add.
+  pluginCloudsEnabled?: boolean;
   execute: DeploymentObservationExecutor & DeploymentCommandExecutor;
   ghCommandPresentation?: GhCommandPresentation;
   readProcessEnv(): NodeJS.ProcessEnv;
@@ -98,7 +100,8 @@ export function createProductionDeploymentRuntime(
       now: ports.now,
       reportDiagnostic: ports.reportDiagnostic
     },
-    ports.gcpEnabled === true
+    ports.gcpEnabled === true,
+    ports.pluginCloudsEnabled === true
   );
   const reads = createDeploymentObservationBindings(ports);
   const lookup = createDeploymentLookup({
@@ -150,6 +153,7 @@ export function createProductionDeploymentRuntime(
     reserveMutation: ports.reserveMutation,
     awsEnabled: ports.awsEnabled,
     gcpEnabled: ports.gcpEnabled === true,
+    pluginCloudsEnabled: ports.pluginCloudsEnabled === true,
     now: ports.now,
     id: ports.id,
     reportError,

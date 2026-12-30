@@ -9,6 +9,7 @@ import {
   DEPLOY_AZURE_FILE,
   DEPLOY_DISPATCHER_FILE,
   DEPLOY_GCP_FILE,
+  DEPLOY_PLUGIN_FILE,
   DEPLOY_TEMPLATE_VAR_TARGET_CLUSTER_ARCH_FALLBACK_PLATFORMS,
   DEPLOY_TEMPLATE_VAR_TARGET_CLUSTER_ARCH_MODE,
   RADIUS_BUILD_ARCH_MODE_VAR,
@@ -27,7 +28,8 @@ import {
 import {
   assertTrustedGeneratedWorkflow,
   stripAwsDispatcherJob,
-  stripGcpDispatcherJob
+  stripGcpDispatcherJob,
+  stripPluginDispatcherJob
 } from "./generated-policy.js";
 
 const BASE_TEMPLATES = {
@@ -433,12 +435,22 @@ describe("the committed GCP deploy template", () => {
       );
 
     expect(
-      check(dispatcher, [DEPLOY_AZURE_FILE, DEPLOY_AWS_FILE, DEPLOY_GCP_FILE])
+      check(dispatcher, [
+        DEPLOY_AZURE_FILE,
+        DEPLOY_AWS_FILE,
+        DEPLOY_GCP_FILE,
+        DEPLOY_PLUGIN_FILE
+      ])
     ).not.toThrow();
+    expect(
+      check(dispatcher, [DEPLOY_AZURE_FILE, DEPLOY_AWS_FILE, DEPLOY_GCP_FILE])
+    ).toThrow(/must not contain an unexpected plugin cloud job/);
     expect(check(dispatcher, [DEPLOY_AZURE_FILE, DEPLOY_AWS_FILE])).toThrow(
       /must not contain an GCP job/
     );
-    const azureOnly = stripGcpDispatcherJob(stripAwsDispatcherJob(dispatcher));
+    const azureOnly = stripPluginDispatcherJob(
+      stripGcpDispatcherJob(stripAwsDispatcherJob(dispatcher))
+    );
     expect(check(azureOnly, [DEPLOY_AZURE_FILE])).not.toThrow();
     expect(parseYaml(azureOnly).jobs).not.toHaveProperty("gcp");
   });

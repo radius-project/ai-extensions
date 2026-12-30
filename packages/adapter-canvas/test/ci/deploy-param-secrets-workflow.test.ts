@@ -33,9 +33,19 @@ const ACTION_DIRECTORY = path.join(EXTENSION, "actions", "run-rad-commands");
 const PROVIDER_WORKFLOWS = [
   "run-rad-commands-aws.yml",
   "run-rad-commands-azure.yml",
-  "run-rad-commands-gcp.yml"
+  "run-rad-commands-gcp.yml",
+  "run-rad-commands-plugin.yml"
 ];
 const COLLECT_STEP = "Collect application parameter secrets";
+// A plugin cloud's key has a secret for each field its plugin names, so its
+// workflows can't name them either.
+const PLUGIN_WORKFLOWS = [
+  "delete-environment-plugin.yml",
+  "delete-plugin.yml",
+  "run-rad-commands-plugin.yml",
+  "verify-plugin.yml"
+];
+const COLLECT_KEY_STEP = "Collect the cloud's key and kubeconfig";
 const WHOLE_SECRETS_CONTEXT =
   /toJSON\s*\(\s*secrets\s*\)|\$\{\{\s*secrets\s*\}\}/gi;
 
@@ -96,19 +106,23 @@ function runBash(
 }
 
 describe("reading the whole secrets context", () => {
-  it("happens only in each provider workflow's collect step", () => {
+  it("happens only in each provider workflow's collect steps", () => {
     const readers = yamlFiles(EXTENSION).flatMap((file) => {
       const source = readFileSync(file, "utf8");
       return (source.match(WHOLE_SECRETS_CONTEXT) ?? []).map(() =>
         path.relative(EXTENSION, file)
       );
     });
-    expect(readers.sort()).toEqual(PROVIDER_WORKFLOWS);
+    expect(readers.sort()).toEqual(
+      [...PROVIDER_WORKFLOWS, ...PLUGIN_WORKFLOWS].sort()
+    );
 
     for (const workflow of PROVIDER_WORKFLOWS) {
       const steps = jobSteps(workflow);
-      const holders = steps.filter((step) =>
-        JSON.stringify(step).match(WHOLE_SECRETS_CONTEXT)
+      const holders = steps.filter(
+        (step) =>
+          step.name !== COLLECT_KEY_STEP &&
+          JSON.stringify(step).match(WHOLE_SECRETS_CONTEXT)
       );
       expect(holders.map((step) => step.name)).toEqual([COLLECT_STEP]);
       const collect = holders[0];
@@ -132,6 +146,56 @@ describe("reading the whole secrets context", () => {
       );
     }
   });
+
+  it.each(PLUGIN_WORKFLOWS)(
+    "hands only a plugin cloud's key and kubeconfig to the next step of %s",
+    (workflow) => {
+      const steps = jobSteps(workflow);
+      const collect = steps.find((step) => step.name === COLLECT_KEY_STEP);
+      if (!collect?.run) throw new Error(`${workflow} doesn't collect the key`);
+      expect(collect.uses).toBeUndefined();
+      expect(collect.env).toEqual({
+        RADIUS_SECRETS: "${{ toJSON(secrets) }}"
+      });
+      const next = steps[steps.indexOf(collect) + 1];
+      expect(next.uses).toContain("/actions/plugin-cloud@");
+      expect(next.with).toMatchObject({
+        mode: "check",
+        "secrets-file": "${{ steps.cloud-secrets.outputs.file }}"
+      });
+      // A self-hosted runner outlives the job.
+      expect(steps.at(-1)).toMatchObject({
+        if: "${{ always() }}",
+        with: { mode: "forget" }
+      });
+
+      const directory = temporaryDirectory();
+      const output = path.join(directory, "output");
+      const result = runBash(
+        collect.run,
+        {
+          RUNNER_TEMP: directory,
+          GITHUB_OUTPUT: output,
+          RADIUS_SECRETS: JSON.stringify({
+            github_token: "ghs_token",
+            RADIUS_PARAM_PASSWORD: "app-password",
+            RADIUS_CLOUD_FIELD_KEY: "line 1\nline 2",
+            radius_cloud_kubeconfig: "a kubeconfig",
+            RADIUS_CLOUD_OTHER: "not one of them"
+          })
+        },
+        directory
+      );
+      expect(result.status).toBe(0);
+      expect(result.stdout + result.stderr).toBe("");
+      const file = readFileSync(output, "utf8").trim().replace("file=", "");
+      expect(statSync(file).mode & 0o777).toBe(0o600);
+      expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
+        RADIUS_CLOUD_FIELD_KEY: "line 1\nline 2",
+        RADIUS_CLOUD_KUBECONFIG: "a kubeconfig"
+      });
+    }
+  );
 
   it("detects any other reader", () => {
     expect("env:\n  X: ${{ toJson( secrets ) }}").toMatch(

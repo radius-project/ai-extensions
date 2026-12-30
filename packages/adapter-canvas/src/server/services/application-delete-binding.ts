@@ -8,6 +8,7 @@ import {
   type createDeploymentRepository
 } from "@radius-project/adapter-shared";
 import {
+  deleteApplicationProviderFile,
   admitApplicationDelete,
   sameAdmittedApplicationDelete,
   WORKFLOW_READ_LIMITS
@@ -49,6 +50,9 @@ interface ApplicationDeleteBindingDependencies {
     redact: SelectedGhExecutor["redact"]
   ): ResolveDeployment;
   awsEnabled: boolean;
+  // The repository's delete dispatcher keeps the jobs these switches add.
+  gcpEnabled?: boolean;
+  pluginCloudsEnabled?: boolean;
   now: GuardedDelete["now"];
   id: GuardedDelete["id"];
   sleep: GuardedDelete["sleep"];
@@ -160,10 +164,14 @@ export function createApplicationDeleteBinding(
       async execute(target, identity, force, confirmed) {
         const github = createSelectedDeleteGitHub(executor);
         const sourceRevision = await resolveDeleteTemplateCommit(github.read);
+        const includeGcp = deps.gcpEnabled === true;
+        const includePlugins = deps.pluginCloudsEnabled === true;
         const generated = await generateDeleteWorkflow(
           target.environment,
           {
             includeAws: deps.awsEnabled,
+            includeGcp,
+            includePlugins,
             fetchTemplate: async (name, ref) => {
               const file = await github.file(
                 "radius-project/ai-extensions",
@@ -180,16 +188,17 @@ export function createApplicationDeleteBinding(
           sourceRevision
         );
         const workflows = Object.fromEntries(
-          deleteApplicationWorkflowFiles(deps.awsEnabled).map((name) => [
-            name,
-            generated[name]
-          ])
+          deleteApplicationWorkflowFiles(
+            deps.awsEnabled,
+            includeGcp,
+            includePlugins
+          ).map((name) => [name, generated[name]])
         );
         if (
           !generated[workflowFile].includes("approved_force_proof:") ||
-          !workflows[`delete-${identity.provider}.yml`]?.includes(
-            "approved-force-proof:"
-          )
+          !workflows[
+            deleteApplicationProviderFile(identity.provider)
+          ]?.includes("approved-force-proof:")
         )
           throw new Error(
             "The configured Radius workflow source does not support guarded application deletion."

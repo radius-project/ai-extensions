@@ -1,3 +1,4 @@
+import { isPluginCloudName } from "./platforms/plugin-cloud.js";
 import { isValidRepoSlug } from "./platforms/setup-azure-identity.js";
 
 export interface DeploymentTarget {
@@ -33,6 +34,8 @@ export function resolveDeploymentTarget(
     awsEnabled: boolean;
     // Off unless the composition root turns GCP on.
     gcpEnabled?: boolean;
+    // The same for the clouds that Radius plugins add.
+    pluginCloudsEnabled?: boolean;
     normalizeAppFile(path: string): string;
   }
 ): { target: DeploymentTarget } | { error: string; status: 400 | 409 } {
@@ -78,7 +81,9 @@ export function resolveDeploymentTarget(
   const enabled =
     target.provider === "azure" ||
     (target.provider === "aws" && options.awsEnabled) ||
-    (target.provider === "gcp" && options.gcpEnabled === true);
+    (target.provider === "gcp" && options.gcpEnabled === true) ||
+    (isPluginCloudName(target.provider) &&
+      options.pluginCloudsEnabled === true);
   if (!enabled)
     return {
       status: 400,

@@ -1,4 +1,5 @@
 import { assertNoUnresolvedPlaceholders, fillTemplate } from "./template.js";
+import { isPluginCloudName } from "../platforms/plugin-cloud.js";
 import { RADIUS_REF } from "./deploy.js";
 import { AWS_RADIUS_RELEASE_OVERRIDE } from "./aws-radius-release.js";
 
@@ -28,6 +29,25 @@ export const DELETE_ENV_AWS_FILE = "delete-environment-aws.yml";
 // The GCP provider workflows, committed only while the GCP switch is on.
 export const DELETE_GCP_FILE = "delete-gcp.yml";
 export const DELETE_ENV_GCP_FILE = "delete-environment-gcp.yml";
+// The provider workflows of every plugin cloud, committed only while the plugin
+// cloud switch is on.
+export const DELETE_PLUGIN_FILE = "delete-plugin.yml";
+export const DELETE_ENV_PLUGIN_FILE = "delete-environment-plugin.yml";
+
+/** The provider workflow that deletes an application from `provider`. */
+export function deleteApplicationProviderFile(provider: string): string {
+  return isPluginCloudName(provider) ? DELETE_PLUGIN_FILE : (
+      `delete-${provider}.yml`
+    );
+}
+
+/**
+ * The value the application-delete dispatcher takes for an approved provider.
+ * It refuses a name it doesn't know, so a plugin cloud's name has a prefix.
+ */
+export function approvedDeleteProvider(provider: string): string {
+  return isPluginCloudName(provider) ? `plugin-${provider}` : provider;
+}
 
 // The exact name of the guard step inside `delete-environment-azure.yml` that
 // fails when applications are still deployed to the environment. The canvas
@@ -99,7 +119,12 @@ export function generateDeleteWorkflow(
       AWS_RADIUS_RELEASE_OVERRIDE
     })
   };
-  for (const file of [DELETE_GCP_FILE, DELETE_ENV_GCP_FILE]) {
+  for (const file of [
+    DELETE_GCP_FILE,
+    DELETE_ENV_GCP_FILE,
+    DELETE_PLUGIN_FILE,
+    DELETE_ENV_PLUGIN_FILE
+  ]) {
     if (templates[file])
       files[file] = fillTemplate(templates[file], {
         ENV: env,

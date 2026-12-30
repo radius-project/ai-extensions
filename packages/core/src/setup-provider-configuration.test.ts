@@ -123,6 +123,9 @@ function recorder(overrides: Partial<SetupProviderConfigurationPorts> = {}) {
       calls.push(["write", name, value]);
       return false;
     },
+    writeEnvironmentSecrets: async () => {
+      calls.push(["secrets"]);
+    },
     report: (event) => {
       calls.push(["event", event]);
     },
@@ -202,6 +205,39 @@ describe("setup provider configuration", () => {
       ]);
     }
   );
+
+  it("saves what a plugin cloud's workflows read, and its secrets last", async () => {
+    const { calls, ports } = recorder();
+    await expect(
+      applySetupProviderConfiguration(
+        "fabrikam",
+        {
+          cluster: "apps.fabrikam.example:6443",
+          namespace: "shop",
+          pluginCloud: {
+            image: "ghcr.io/fabrikam/plugin@sha256:abc",
+            scope: "projects/demo",
+            credential: "apiKey",
+            fields: ["user", "key"],
+            recipePack: "fabrikam/recipes//pack.bicep@abc"
+          }
+        },
+        ports
+      )
+    ).resolves.toEqual({ provider: "fabrikam", credentialsComplete: true });
+    expect(calls.filter(([kind]) => kind === "write")).toEqual([
+      ["write", "RADIUS_CLOUD", "fabrikam"],
+      ["write", "RADIUS_CLOUD_IMAGE", "ghcr.io/fabrikam/plugin@sha256:abc"],
+      ["write", "RADIUS_CLOUD_SCOPE", "projects/demo"],
+      ["write", "RADIUS_CLOUD_CREDENTIAL", "apiKey"],
+      ["write", "RADIUS_CLOUD_CREDENTIAL_FIELDS", "user,key"],
+      ["write", "RADIUS_CLOUD_RECIPE_PACK", "fabrikam/recipes//pack.bicep@abc"],
+      ["write", "RADIUS_CLOUD_CLUSTER", "apps.fabrikam.example:6443"],
+      ["write", "KUBERNETES_NAMESPACE", "shop"],
+      ["write", "RADIUS_ENVIRONMENT_DELETED", "false"]
+    ]);
+    expect(calls.at(-1)).toEqual(["secrets"]);
+  });
 
   it("defaults a GCP environment to kind and real GCP, and reports a missing provider", async () => {
     const { calls, ports } = recorder();

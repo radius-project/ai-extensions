@@ -1,8 +1,14 @@
-// Canvas adapter: the clouds that Radius plugins add to this repository. Each has
-// a description in .radius/clouds/, written when the plugin was added.
+// Canvas adapter: the clouds that Radius plugins add. Each has one file in the
+// extension's clouds folder, so a new cloud needs no code here.
+//
+// They are a prototype and stay off unless the Copilot app starts with
+// RADIUS_CANVAS_PLUGIN_CLOUDS=1. Off, the Canvas offers no plugin cloud,
+// refuses to create, deploy to, or delete an environment on one, and commits no
+// workflows for them. The composition root reads the switch once and injects it.
 
-import { promises as fs } from "node:fs";
+import { existsSync, promises as fs } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
 import {
   getPlatform,
@@ -10,7 +16,9 @@ import {
   PLUGIN_CLOUDS_DIR,
   type PluginCloud
 } from "@radius-project/core";
-import { safeWorkspacePath } from "@radius-project/adapter-shared";
+import { resolvePluginRoot } from "./plugin-root.js";
+
+export const PLUGIN_CLOUDS_SWITCH_VARIABLE = "RADIUS_CANVAS_PLUGIN_CLOUDS";
 
 export interface PluginClouds {
   readonly clouds: readonly PluginCloud[];
@@ -18,7 +26,19 @@ export interface PluginClouds {
   readonly problems: readonly string[];
 }
 
+export interface PluginCloudSource {
+  readonly enabled: boolean;
+  read(): Promise<PluginClouds>;
+  find(name: string): Promise<PluginCloud | null>;
+}
+
 export const NO_PLUGIN_CLOUDS: PluginClouds = { clouds: [], problems: [] };
+
+export const PLUGIN_CLOUDS_OFF: PluginCloudSource = {
+  enabled: false,
+  read: async () => NO_PLUGIN_CLOUDS,
+  find: async () => null
+};
 
 function isMissing(error: unknown): boolean {
   return error instanceof Error && "code" in error && error.code === "ENOENT";
@@ -35,7 +55,6 @@ async function readPluginCloud(
   try {
     value = parseYaml(await fs.readFile(path.join(directory, file), "utf8"));
   } catch {
-    // The parser's message quotes the file, which may hold something private.
     return problem("it can't be read as YAML");
   }
   const parsed = parsePluginCloud(value);
@@ -47,18 +66,13 @@ async function readPluginCloud(
 }
 
 export async function readPluginClouds(
-  workspacePath: string | null | undefined
+  directory: string
 ): Promise<PluginClouds> {
-  if (!workspacePath) return NO_PLUGIN_CLOUDS;
-  const directory = safeWorkspacePath(workspacePath, PLUGIN_CLOUDS_DIR);
   let files: string[];
   try {
-    const entries = await fs.readdir(directory, { withFileTypes: true });
-    // Regular files only, so a link can't point the Canvas outside the repo.
-    // A built-in cloud's plugin has a file too, which the Canvas doesn't need.
-    files = entries
-      .filter((entry) => entry.isFile() && entry.name.endsWith(".yaml"))
-      .map((entry) => entry.name)
+    // A built-in cloud can have a plugin too, which the Canvas doesn't need.
+    files = (await fs.readdir(directory))
+      .filter((name) => name.endsWith(".yaml"))
       .filter((name) => !getPlatform(name.slice(0, -".yaml".length)))
       .sort();
   } catch (error) {
@@ -74,4 +88,34 @@ export async function readPluginClouds(
       "problem" in entry ? [entry.problem] : []
     )
   };
+}
+
+export function createPluginCloudSource(directory: string): PluginCloudSource {
+  return {
+    enabled: true,
+    read: () => readPluginClouds(directory),
+    find: async (name) =>
+      (await readPluginClouds(directory)).clouds.find(
+        (cloud) => cloud.name === name
+      ) ?? null
+  };
+}
+
+export function pluginCloudSourceFromSwitch(
+  environment: Readonly<Record<string, string | undefined>>,
+  moduleDirectory: string = path.dirname(fileURLToPath(import.meta.url))
+): PluginCloudSource {
+  if (environment[PLUGIN_CLOUDS_SWITCH_VARIABLE] !== "1")
+    return PLUGIN_CLOUDS_OFF;
+  const installed = path.join(
+    resolvePluginRoot(moduleDirectory),
+    PLUGIN_CLOUDS_DIR
+  );
+  // A dev run loads this module from packages/adapter-canvas/src.
+  const source = path.resolve(
+    moduleDirectory,
+    "../../../extensions/radius",
+    PLUGIN_CLOUDS_DIR
+  );
+  return createPluginCloudSource(existsSync(installed) ? installed : source);
 }

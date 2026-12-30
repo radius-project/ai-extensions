@@ -21,6 +21,7 @@ import {
   initializeGkeClusterPicker,
   parseGcpClusterChoice
 } from "./gke-clusters.js";
+import { createPluginCloudPanels } from "./plugin-cloud.js";
 import {
   createEnvironmentConfirmDialog,
   inPageNotices
@@ -218,6 +219,7 @@ export function initializeEnvironmentPage(
     promptRoleSelection: discovery.promptAppSelection
   });
 
+  const pluginClouds = createPluginCloudPanels(context);
   // Rendered only while the GCP switch is on.
   const gkeClusters = initializeGkeClusterPicker(context);
   const profiles = initializeCredentialProfilesPanel(context, {
@@ -225,7 +227,8 @@ export function initializeEnvironmentPage(
     selectableProviders: options.selectableProviders ?? [
       "azure",
       ...(state.awsEnabled ? (["aws"] as const) : []),
-      ...(state.gcpEnabled ? (["gcp"] as const) : [])
+      ...(state.gcpEnabled ? (["gcp"] as const) : []),
+      ...pluginClouds.clouds
     ],
     mutationNonce: state.mutationNonce,
     ghCommandPresentation: state.ghCommandPresentation,
@@ -238,6 +241,7 @@ export function initializeEnvironmentPage(
       selectedProfile = profile;
       awsIdentity.setProfile(profile?.provider === "aws" ? profile : null);
       if (profile?.provider === "gcp") void gkeClusters?.load(profile);
+      pluginClouds.show(profile);
       refreshCreateEligibility();
       const summary = context.dom.byId("env-profile-summary");
       if (summary) {
@@ -576,6 +580,15 @@ export function initializeEnvironmentPage(
       );
       return;
     }
+    if (pluginClouds.clouds.includes(selectedProfile.provider)) {
+      createPluginCloudEnvironment(
+        selectedProfile,
+        githubReadiness.selectionHandle,
+        environment,
+        targetRepo
+      );
+      return;
+    }
     const provider = selectedProfile.provider === "aws" ? "aws" : "azure";
     const tenantId = (selectedProfile.tenantId ?? "").trim();
     const subscriptionId = (selectedProfile.subscriptionId ?? "").trim();
@@ -793,6 +806,41 @@ export function initializeEnvironmentPage(
       environment,
       "gcp"
     );
+  };
+
+  // The key and kubeconfig go to the local server, which sends them to GitHub.
+  // The server checks the namespace, because only it knows the cluster.
+  const createPluginCloudEnvironment = (
+    profile: CredentialProfile,
+    selectionHandle: string,
+    environment: string,
+    targetRepo: string
+  ): void => {
+    const entry = pluginClouds.read(profile);
+    if (!entry.ok) {
+      showFormError(entry.error);
+      return;
+    }
+    submitCreate(
+      {
+        ...createBody(
+          targetRepo,
+          environment,
+          profile.provider,
+          "",
+          entry.namespace,
+          profile,
+          selectionHandle
+        ),
+        scope: profile.scope,
+        credential: profile.credential,
+        secrets: entry.secrets,
+        kubeconfig: entry.kubeconfig
+      },
+      environment,
+      profile.provider
+    );
+    pluginClouds.clear();
   };
 
   const submitCreate = (

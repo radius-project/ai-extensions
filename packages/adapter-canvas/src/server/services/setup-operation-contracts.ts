@@ -1,4 +1,6 @@
 import type { GcpSwitch } from "../../gcp-switch.js";
+import type { PluginCloudSource } from "../../plugin-clouds.js";
+import type { PluginCloudSecrets } from "./plugin-cloud-secrets.js";
 import type { SetupResumeRequest } from "@radius-project/core";
 import type { EnvironmentExecutionOwner } from "../../runtime/environment-execution-owner.js";
 import type { SelectionHandleClaim } from "./github-account-readiness.js";
@@ -38,6 +40,9 @@ export interface CreateOperationDependencies {
   awsEnabled: boolean;
   // Off unless the composition root turns GCP on.
   gcp?: GcpSwitch;
+  // Off unless the composition root turns plugin clouds on.
+  pluginClouds?: PluginCloudSource;
+  pluginCloudSecrets?: PluginCloudSecrets;
   // Pure guards and factories. Injected rather than imported so the module
   // spawns nothing and the boundary of what this route can reach stays visible.
   isValidRepoSlug(value: unknown): boolean;

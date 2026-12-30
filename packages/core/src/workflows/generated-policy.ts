@@ -2,13 +2,16 @@ import {
   DEPLOY_AWS_FILE,
   DEPLOY_AZURE_FILE,
   DEPLOY_DISPATCHER_FILE,
-  DEPLOY_GCP_FILE
+  DEPLOY_GCP_FILE,
+  DEPLOY_PLUGIN_FILE
 } from "./deploy.js";
 import {
   DELETE_AWS_FILE,
   DELETE_ENV_AWS_FILE,
   DELETE_ENV_GCP_FILE,
-  DELETE_GCP_FILE
+  DELETE_ENV_PLUGIN_FILE,
+  DELETE_GCP_FILE,
+  DELETE_PLUGIN_FILE
 } from "./delete.js";
 import { VERIFY_OPERATION_INPUT } from "../setup-verification-plan.js";
 
@@ -30,6 +33,15 @@ const switchedClouds: readonly {
     job: "gcp",
     label: "GCP",
     files: new Set([DEPLOY_GCP_FILE, DELETE_GCP_FILE, DELETE_ENV_GCP_FILE])
+  },
+  {
+    job: "plugin",
+    label: "unexpected plugin cloud",
+    files: new Set([
+      DEPLOY_PLUGIN_FILE,
+      DELETE_PLUGIN_FILE,
+      DELETE_ENV_PLUGIN_FILE
+    ])
   }
 ];
 const unsafeTriggers = new Set([
@@ -213,13 +225,15 @@ export function assertTrustedGeneratedWorkflow(
 
 export function deployWorkflowFiles(
   includeAws: boolean,
-  includeGcp = false
+  includeGcp = false,
+  includePlugins = false
 ): string[] {
   return [
     DEPLOY_DISPATCHER_FILE,
     DEPLOY_AZURE_FILE,
     ...(includeAws ? [DEPLOY_AWS_FILE] : []),
-    ...(includeGcp ? [DEPLOY_GCP_FILE] : [])
+    ...(includeGcp ? [DEPLOY_GCP_FILE] : []),
+    ...(includePlugins ? [DEPLOY_PLUGIN_FILE] : [])
   ];
 }
 
@@ -231,7 +245,14 @@ export function stripGcpDispatcherJob(yaml: string): string {
   return stripDispatcherJob(yaml, "gcp");
 }
 
-function stripDispatcherJob(yaml: string, job: "aws" | "gcp"): string {
+export function stripPluginDispatcherJob(yaml: string): string {
+  return stripDispatcherJob(yaml, "plugin");
+}
+
+function stripDispatcherJob(
+  yaml: string,
+  job: "aws" | "gcp" | "plugin"
+): string {
   const lines = yaml.split("\n");
   const header = new RegExp(`^  ${job}:\\s*$`);
   const start = lines.findIndex((line) => header.test(line));

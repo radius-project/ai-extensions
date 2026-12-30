@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { parsePluginCloud, pluginCloudOf } from "./plugin-cloud.js";
+import {
+  parsePluginCloud,
+  pluginCloudFieldSecret,
+  pluginCloudOf,
+  pluginCloudSettings
+} from "./plugin-cloud.js";
 
+const COMMIT = "b".repeat(40);
 const IMAGE = `ghcr.io/fabrikam/plugin-fabrikam@sha256:${"a".repeat(64)}`;
 
 // What the plugin of a cloud with an API key describes.
@@ -19,7 +25,12 @@ const FABRIKAM = {
       fields: ["key"]
     }
   ],
-  types: ["Fabrikam.Storage/Bucket"]
+  types: ["Fabrikam.Storage/Bucket"],
+  recipePack: {
+    repository: "https://github.com/fabrikam/recipes",
+    path: "packs/fabrikam.bicep",
+    commit: COMMIT
+  }
 };
 
 describe("parsePluginCloud", () => {
@@ -53,7 +64,12 @@ describe("parsePluginCloud", () => {
               { name: "key", label: "Key", jsonDocument: false, secret: true }
             ]
           }
-        ]
+        ],
+        recipePack: {
+          repository: "fabrikam/recipes",
+          path: "packs/fabrikam.bicep",
+          commit: COMMIT
+        }
       }
     });
   });
@@ -184,7 +200,29 @@ describe("parsePluginCloud", () => {
       "a credential with no fields",
       { ...FABRIKAM, credentials: [{ kind: "apiKey" }] },
       "the credential apiKey needs a list of fields"
-    ]
+    ],
+    [
+      "two fields with one secret name",
+      {
+        ...FABRIKAM,
+        credentials: [{ kind: "apiKey", fields: ["user_id", "user-id"] }]
+      },
+      "would be saved as the same secret"
+    ],
+    ["no recipe pack", { ...FABRIKAM, recipePack: undefined }, "`recipePack`"],
+    ...[
+      { repository: "https://example.com/fabrikam/recipes" },
+      { path: "../packs/fabrikam.bicep" },
+      { path: "packs/fabrikam.json" },
+      { commit: "main" }
+    ].map(
+      (change) =>
+        [
+          `a recipe pack with ${JSON.stringify(change)}`,
+          { ...FABRIKAM, recipePack: { ...FABRIKAM.recipePack, ...change } },
+          "`recipePack` must name"
+        ] as const
+    )
   ])("refuses %s", (_case, value, error) => {
     const result = parsePluginCloud(value);
     expect(result).toMatchObject({ ok: false });
@@ -202,5 +240,59 @@ describe("pluginCloudOf", () => {
     [{ RADIUS_CLOUD: "azure" }, ""]
   ])("reads %j as %j", (variables, cloud) => {
     expect(pluginCloudOf(variables)).toBe(cloud);
+  });
+});
+
+describe("pluginCloudFieldSecret", () => {
+  it("names the GitHub secret of a field", () => {
+    expect(pluginCloudFieldSecret("secret_key")).toBe(
+      "RADIUS_CLOUD_FIELD_SECRET_KEY"
+    );
+    expect(pluginCloudFieldSecret("user-id")).toBe(
+      "RADIUS_CLOUD_FIELD_USER_ID"
+    );
+  });
+});
+
+describe("pluginCloudSettings", () => {
+  const parsed = parsePluginCloud(FABRIKAM);
+  if (!parsed.ok) throw new Error(parsed.error);
+  const { cloud } = parsed;
+
+  it("turns what a person entered into what the workflows read", () => {
+    expect(
+      pluginCloudSettings(cloud, {
+        scope: { regions: "region-1", projects: " demo ", other: "ignored" },
+        credential: "apiKey"
+      })
+    ).toEqual({
+      ok: true,
+      settings: {
+        image: IMAGE,
+        scope: "projects/demo/regions/region-1",
+        credential: "apiKey",
+        fields: ["key"],
+        recipePack: `fabrikam/recipes//packs/fabrikam.bicep@${COMMIT}`
+      }
+    });
+  });
+
+  it.each([
+    ["a missing value", { projects: "demo" }, "apiKey", "Region must have"],
+    [
+      "a value that would change the path",
+      { projects: "demo/regions/other", regions: "region-1" },
+      "apiKey",
+      "Project must have"
+    ],
+    [
+      "a sign-in the cloud doesn't have",
+      { projects: "demo", regions: "region-1" },
+      "password",
+      "Choose how to sign in to Fabrikam."
+    ]
+  ])("refuses %s", (_case, scope, credential, error) => {
+    const result = pluginCloudSettings(cloud, { scope, credential });
+    expect(!result.ok && result.error).toContain(error);
   });
 });

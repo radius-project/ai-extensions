@@ -26,6 +26,7 @@ import {
   GCP_GKE_LOCATION_VARIABLE,
   gcpClusterIdentity
 } from "@radius-project/core/platforms";
+import { PLUGIN_CLOUD_CLUSTER_VARIABLE } from "@radius-project/core";
 
 export interface NamespaceClaimant {
   readonly environment: string;
@@ -148,7 +149,9 @@ export function claimantFromVariables(
     return { kind: "indeterminate", missing: "its cloud provider" };
   }
   const recorded = (
-    variables[CLUSTER_VARIABLE_BY_PROVIDER[provider]] ?? ""
+    variables[
+      CLUSTER_VARIABLE_BY_PROVIDER[provider] ?? PLUGIN_CLOUD_CLUSTER_VARIABLE
+    ] ?? ""
   ).trim();
   // A GKE environment names its cluster in two more variables.
   const cluster =
