@@ -1,19 +1,24 @@
-# Written by rad cloud publish localhost:5012/plugin-scaleway:final. Run it again to update this file. It never holds a credential.
-# For a test: the image and two of the pack's recipes are in a registry on the
-# test machine until they are published.
+# Written by rad cloud publish ghcr.io/kachawla/plugin-scaleway:0.1.0. Run it again to update this file. It never holds a credential.
+# For a test: the image is private on GHCR, and two of the pack's recipes are in
+# a registry on the test machine until they are published.
 name: scaleway
 displayName: Scaleway
 namespace: Scaleway
 scope:
   - projects
   - regions
-image: localhost:5012/plugin-scaleway@sha256:2dd50de0fe2a4ebe1ec961c0400ad8e4e69e0f71230f3eea4ee83f09202fe0a7
+image: ghcr.io/kachawla/plugin-scaleway@sha256:63a81eeed26602254558addc6f34ca179ffbb77d5255227f66b8ae87c0d2fa05
 types:
+  - Scaleway.ContainerRegistry/Namespace
   - Scaleway.ObjectStorage/Bucket
   - Scaleway.Queues/Queue
+  - Scaleway.Queues/SqsCredentials
+  - Scaleway.ServerlessContainers/Container
+  - Scaleway.ServerlessContainers/Namespace
+  - Scaleway.ServerlessContainers/Trigger
 credentials:
   - kind: apiKeyAndQueues
-    description: Create an API key in the Scaleway console under IAM & API keys, and Queues credentials with the Manage permission under Queues, Credentials, in the environment's Project and region.
+    description: An API key from the Scaleway console, under IAM, API keys, and Queues credentials with the Manage permission, under Queues, Credentials, for the same Project and region.
     fields:
       - access_key
       - secret_key
@@ -30,7 +35,6 @@ credentials:
       - queues_secret_key
     notSecret:
       - access_key
-      - queues_access_key
     label: API key and queues
     labels:
       access_key: Access key
@@ -39,9 +43,10 @@ credentials:
       queues_secret_key: Queues secret key
     secret:
       - secret_key
+      - queues_access_key
       - queues_secret_key
   - kind: apiKey
-    description: Create an API key in the Scaleway console, under IAM & API keys.
+    description: An API key from the Scaleway console, under IAM, API keys.
     fields:
       - access_key
       - secret_key
@@ -63,4 +68,5 @@ credentials:
 recipePack:
   repository: https://github.com/radius-project/resource-types-contrib
   path: recipe-packs/scaleway-kubernetes/scaleway-kubernetes.bicep
-  commit: 53f6d22db7e3bcc42ff22016c2228bb1cf0867cb
+  commit: 17019d91fa7a99d30d4b93e376fe5bc4a4734f4a
+bicepExtension: br:ghcr.io/kachawla/plugin-scaleway/bicep:0.1.0
