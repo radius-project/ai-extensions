@@ -270,6 +270,18 @@ test_check_deleted_fails_and_names_what_is_left() {
     return 0
 }
 
+# A registry can be local while the cloud is real.
+test_install_says_where_the_calls_go() {
+    local registry='"registry":{"from":"localhost:5012","to":"registry:5000"}' output
+    reset
+    run check >/dev/null
+    output="$(run install "RADIUS_CLOUD_RECIPE_PACK=fabrikam/recipes//f.bicep@${COMMIT}" \
+        "RADIUS_CLOUD_TEST_SERVERS={${registry}}" GITHUB_STEP_SUMMARY="${TEMP_DIR}/run/summary")"
+    grep -q "go to the real cloud" <<<"${output}" || fail "didn't say the cloud is real: ${output}"
+    grep -q "RADIUS_PLUGIN_CLOUD_ENDPOINT" "${TEMP_DIR}/rad.log" && fail "sent calls to an endpoint"
+    [[ ! -e "${TEMP_DIR}/run/summary" ]] || fail "the summary says test servers were used"
+}
+
 test_forget_deletes_the_key_and_kubeconfig() {
     reset
     run check >/dev/null
@@ -289,5 +301,6 @@ test_check_says_whether_the_kubeconfig_manages_the_gateway
 test_install_refuses_a_bad_pack
 test_test_servers_change_the_registry_and_endpoint
 test_check_deleted_fails_and_names_what_is_left
+test_install_says_where_the_calls_go
 test_forget_deletes_the_key_and_kubeconfig
 echo "PASS: plugin-cloud"

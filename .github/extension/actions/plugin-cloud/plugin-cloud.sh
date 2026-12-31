@@ -165,6 +165,9 @@ install() {
             echo "## This run used test servers"
             echo "Every call to ${RADIUS_CLOUD} went to ${endpoint}, not to the real cloud."
         } >>"${GITHUB_STEP_SUMMARY:-/dev/null}"
+        echo "Calls to ${RADIUS_CLOUD} go to the test servers at ${endpoint}."
+    else
+        echo "Calls to ${RADIUS_CLOUD} go to the real cloud."
     fi
     # Install writes the cloud's Bicep extension to the current folder.
     if [[ ! -x "${HOME}/.rad/bin/bicep" ]]; then
