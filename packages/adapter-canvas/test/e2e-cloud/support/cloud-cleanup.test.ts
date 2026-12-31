@@ -14,6 +14,7 @@ import {
   selectReclaimableGroupResources,
   selectOpenPullRequestHeadRefs,
   selectPrefixedEnvironments,
+  selectUnfinishedDeleteRuns,
   selectStaleStatePackages,
   selectStatePackages,
   selectTestResourceGroups,
@@ -297,6 +298,128 @@ describe("selectExpiredEnvironments", () => {
   });
 });
 
+describe("selectUnfinishedDeleteRuns", () => {
+  const title = (environment: string) =>
+    `Radius - Delete ${environment} [radius:v1 app=todo] azure-cleanup-1-1`;
+  const page = (total: number, runs: unknown[]) => ({
+    total_count: total,
+    workflow_runs: runs
+  });
+
+  // An older cleanup can lose its watch, then delete the environment, so the
+  // check must find its run from the run list, not from the environments.
+  it("selects unfinished Azure delete runs from every page, once each", () => {
+    expect(
+      selectUnfinishedDeleteRuns(
+        [
+          page(6, [
+            { id: 1, display_title: title("radtest-a"), status: "completed" },
+            { id: 2, display_title: title("radtest-b"), status: "queued" },
+            { id: 3, display_title: title("radtest-aws-c"), status: "queued" }
+          ]),
+          page(6, [
+            { id: 2, display_title: title("radtest-b"), status: "queued" },
+            { id: 4, display_title: title("radtest-gone"), status: "waiting" },
+            { id: 5, display_title: title("production"), status: "queued" },
+            { id: 7, display_title: title("radtest-d"), status: "in_progress" }
+          ])
+        ],
+        "radtest-",
+        1000
+      )
+    ).toEqual(["2", "4", "7"]);
+  });
+
+  it("selects only AWS runs for the AWS prefix", () => {
+    expect(
+      selectUnfinishedDeleteRuns(
+        [
+          page(2, [
+            { id: 3, display_title: title("radtest-aws-c"), status: "queued" },
+            { id: 4, display_title: title("radtest-b"), status: "queued" }
+          ])
+        ],
+        "radtest-aws-",
+        1000
+      )
+    ).toEqual(["3"]);
+  });
+
+  it("counts an unfinished run whose title or ID cannot be read", () => {
+    expect(
+      selectUnfinishedDeleteRuns(
+        [
+          page(3, [
+            { id: 6, display_title: 42, status: "in_progress" },
+            null,
+            { id: 0, display_title: title("radtest-a"), status: "queued" }
+          ])
+        ],
+        "radtest-",
+        1000
+      )
+    ).toEqual(["6", "with no ID"]);
+  });
+
+  it("returns nothing when every run has finished or none is listed", () => {
+    expect(
+      selectUnfinishedDeleteRuns(
+        [
+          page(1, [
+            { id: 1, display_title: title("radtest-a"), status: "completed" }
+          ])
+        ],
+        "radtest-",
+        1000
+      )
+    ).toEqual([]);
+    expect(selectUnfinishedDeleteRuns([page(0, [])], "radtest-", 3)).toEqual(
+      []
+    );
+  });
+
+  // The runs API returns at most `limit` runs for a filtered query, and a
+  // missing page would hide a run, so either gap must stop the reset.
+  it("rejects an incomplete or capped listing", () => {
+    const runs = (count: number) =>
+      Array.from({ length: count }, (_, index) => ({
+        id: index + 1,
+        display_title: title("radtest-aws-c"),
+        status: "completed"
+      }));
+    expect(
+      selectUnfinishedDeleteRuns([page(2, runs(2))], "radtest-", 3)
+    ).toEqual([]);
+    expect(() =>
+      selectUnfinishedDeleteRuns([page(3, runs(3))], "radtest-", 3)
+    ).toThrow("3 delete-application.yml runs are listed");
+    expect(() =>
+      selectUnfinishedDeleteRuns(
+        [page(2, runs(1)), page(1, runs(1))],
+        "radtest-",
+        3
+      )
+    ).toThrow("Only 1 of 2 delete-application.yml runs were listed");
+  });
+
+  it("rejects malformed input and a blank prefix", () => {
+    expect(() => selectUnfinishedDeleteRuns({}, "radtest-", 3)).toThrow(
+      "The workflow run listing did not return a JSON array."
+    );
+    expect(() =>
+      selectUnfinishedDeleteRuns([{ workflow_runs: [] }], "radtest-", 3)
+    ).toThrow("A workflow run listing page has no valid total_count.");
+    expect(() =>
+      selectUnfinishedDeleteRuns([page(-1, [])], "radtest-", 3)
+    ).toThrow("no valid total_count");
+    expect(() =>
+      selectUnfinishedDeleteRuns([{ total_count: 0 }], "radtest-", 3)
+    ).toThrow("A workflow run listing page did not return a JSON array.");
+    expect(() => selectUnfinishedDeleteRuns([], " ", 3)).toThrow(
+      "An environment prefix is required"
+    );
+  });
+});
 describe("selectPrefixedEnvironments", () => {
   // A cleanup with max_age_hours=0 and the clean-slate check both need every
   // leaked environment, so age and unreadable timestamps must not hide one.

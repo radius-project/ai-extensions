@@ -145,11 +145,13 @@ function dependencies(
 ) {
   const log: string[] = [];
   const summaries: string[] = [];
+  const outputs: string[] = [];
   // Sleeping moves the clock, so every wait reaches its deadline.
   let now = Date.parse("2026-11-14T02:23:00Z");
   return {
     log,
     summaries,
+    outputs,
     deps: {
       env,
       run,
@@ -163,6 +165,9 @@ function dependencies(
       log: (line: string) => log.push(line),
       summary: async (markdown: string) => {
         summaries.push(markdown);
+      },
+      output: async (name: string, value: string) => {
+        outputs.push(`${name}=${value}`);
       }
     } satisfies AwsCleanupMainDependencies
   };
@@ -174,8 +179,10 @@ describe("runAwsCleanup", () => {
     const sweep = dependencies(ENV, run);
     expect(await runAwsCleanup("sweep", sweep.deps)).toBe(0);
     expect(sweep.log.filter((line) => line.startsWith("::"))).toEqual([]);
+    expect(sweep.outputs).toEqual(["resources-deleted=true"]);
     const verify = dependencies(ENV, run);
     expect(await runAwsCleanup("verify", verify.deps)).toBe(0);
+    expect(verify.outputs).toEqual([]);
     expect(verify.summaries.join("")).toContain("- Verified: no RDS resource");
     // GitHub reads use the App token, and package reads the package token.
     const gh = calls.filter((call) => call.command === "gh");
@@ -249,6 +256,7 @@ describe("runAwsCleanup", () => {
       `::error::AWS is signed in to account 999999999999, not ${ACCOUNT}. Nothing was changed.`
     ]);
     expect(sweep.summaries.join("")).toContain("### AWS cleanup failures");
+    expect(sweep.outputs).toEqual(["resources-deleted=false"]);
     const verify = dependencies(ENV, run);
     expect(await runAwsCleanup("verify", verify.deps)).toBe(1);
     expect(verify.log[0]).toContain("::error::Leaked AWS state remains");

@@ -3,6 +3,7 @@ import { appendFile } from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
+  awsResourcesDeleted,
   findAwsLeftovers,
   resolveAwsCleanupConfig,
   sweepAwsCloudE2E,
@@ -44,6 +45,8 @@ export interface AwsCleanupMainDependencies {
   ): Promise<string>;
   log(line: string): void;
   summary(markdown: string): Promise<void>;
+  // Set a step output, as `name=value` in GITHUB_OUTPUT.
+  output(name: string, value: string): Promise<void>;
 }
 
 export function createAwsCleanupPorts(
@@ -151,6 +154,12 @@ export async function runAwsCleanup(
         list("AWS cleanup warnings", report.warnings) +
         list("AWS cleanup failures", report.failures)
     );
+    // reset-fixture reads this, so a failed Radius delete whose resources
+    // the sweep removed does not keep the fixture branch.
+    await dependencies.output(
+      "resources-deleted",
+      String(awsResourcesDeleted(report))
+    );
     return report.failures.length > 0 ? 1 : 0;
   }
   const { findings, warnings } = await findAwsLeftovers(config, ports);
@@ -177,6 +186,7 @@ if (
   realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)
 ) {
   const summaryFile = process.env.GITHUB_STEP_SUMMARY;
+  const outputFile = process.env.GITHUB_OUTPUT;
   process.exitCode = await runAwsCleanup(process.argv[2], {
     env: process.env,
     run: runCommand,
@@ -188,6 +198,9 @@ if (
     log: (line) => console.log(line),
     summary: async (markdown) => {
       if (summaryFile && markdown) await appendFile(summaryFile, markdown);
+    },
+    output: async (name, value) => {
+      if (outputFile) await appendFile(outputFile, `${name}=${value}\n`);
     }
   });
 }

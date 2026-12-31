@@ -94,8 +94,9 @@ export {
 // retry, and the sweep fails. A failed step 1 fails the sweep too, but, as in
 // the Azure sweep, when the delete's run finished without succeeding the
 // environment still goes on to step 4 if steps 2 and 3 pass and fresh reads
-// of AWS and the clusters list nothing of it. A run that may still be going
-// keeps everything. A delete
+// of AWS and the clusters list nothing of it. Then the sweep still fails, but
+// awsResourcesDeleted is true, so the fixture branch can be reset. A run that
+// may still be going keeps everything. A delete
 // that fails the same way every day would otherwise keep the environment's
 // access forever. The GitHub environment goes last: it is what makes a later
 // sweep find the environment again.
@@ -258,8 +259,23 @@ export interface AwsCleanupPorts {
 
 export interface AwsCleanupReport {
   readonly failures: string[];
+  // The failures that are a finished Radius application delete that did not
+  // succeed. Each is in `failures` too.
+  readonly applicationDeleteFailures: string[];
   readonly warnings: string[];
   readonly done: string[];
+}
+
+/**
+ * Whether the sweep deleted everything it found, by Radius or by the cloud
+ * and cluster APIs. A failed Radius delete alone does not stop this: the
+ * sweep removes an environment whose delete failed only after fresh reads
+ * find nothing of it, and any later failure is in the report as well.
+ */
+export function awsResourcesDeleted(report: AwsCleanupReport): boolean {
+  return report.failures.every((line) =>
+    report.applicationDeleteFailures.includes(line)
+  );
 }
 
 /**
@@ -825,12 +841,17 @@ interface Target {
 // happen.
 class Report implements AwsCleanupReport, SweepReport {
   readonly failures: string[] = [];
+  readonly applicationDeleteFailures: string[] = [];
   readonly warnings: string[] = [];
   readonly done: string[] = [];
   constructor(private readonly log: (line: string) => void) {}
   fail(line: string): void {
     this.failures.push(line);
     this.log(`::error::${line}`);
+  }
+  failApplicationDelete(line: string): void {
+    this.applicationDeleteFailures.push(line);
+    this.fail(line);
   }
   warn(line: string): void {
     this.warnings.push(line);
@@ -2331,7 +2352,7 @@ export async function sweepAwsCloudE2E(
         const line = `Deleting the Radius application in ${target.name} failed: ${errorMessage(error)}`;
         if (error instanceof ApplicationDeleteFailed) {
           target.deleteFailed = true;
-          report.fail(line);
+          report.failApplicationDelete(line);
         } else {
           // The run may still be deleting, and needs the access step 4
           // removes until it ends.

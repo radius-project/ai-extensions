@@ -1988,7 +1988,8 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
         mintAppToken: (appConfig, permissions) =>
           mintGitHubAppToken(appConfig, undefined, permissions),
         log: awsPorts.log,
-        summary: () => Promise.resolve()
+        summary: () => Promise.resolve(),
+        output: () => Promise.resolve()
       }),
       // The fixture owns the app's namespace and deletes it at teardown.
       { ownedNamespace: FIXTURE_RADIUS_ENVIRONMENT_NAMESPACE }
