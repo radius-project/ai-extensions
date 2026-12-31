@@ -286,7 +286,9 @@ export function createWorkflowRollbackPorts(
   // only on the exact blob provenance verified, and never on a branch that
   // moved since the read: rollback can be retried, an overwrite cannot.
   // Consecutive reverts on one branch build on the commit GitHub returned for
-  // the previous one, because a branch read can briefly lag behind it.
+  // the previous one, because a branch read can briefly lag behind it. When
+  // someone else commits in between, GitHub refuses that remembered head, so
+  // the revert reads the branch once more and checks the exact file again.
   const knownHeads = new Map<string, string>();
   const revert = async (
     input: {
@@ -297,7 +299,8 @@ export function createWorkflowRollbackPorts(
       message: string;
       beforeWrite?(): void;
     },
-    change: { kind: "delete" } | { kind: "add"; contentBase64: string }
+    change: { kind: "delete" } | { kind: "add"; contentBase64: string },
+    readBranch = false
   ): Promise<MutationResult> => {
     const signedResult = (
       result: WorkflowRollbackCommandResult
@@ -318,11 +321,8 @@ export function createWorkflowRollbackPorts(
     };
     const file = { repo: input.repo, branch: input.branch, path: input.path };
     const headKey = `${input.repo}\0${input.branch}`;
-    const snapshot = await readSignedCommitSnapshot(
-      ports,
-      file,
-      knownHeads.get(headKey)
-    );
+    const knownHead = readBranch ? undefined : knownHeads.get(headKey);
+    const snapshot = await readSignedCommitSnapshot(ports, file, knownHead);
     if (snapshot.state === "unreadable")
       return { ok: false, detail: snapshot.detail };
     if (snapshot.state !== "present" || snapshot.blobSha !== input.blobSha) {
@@ -348,6 +348,10 @@ export function createWorkflowRollbackPorts(
     if (outcome.state === "committed")
       knownHeads.set(headKey, outcome.commitSha);
     else if (outcome.state === "unknown") knownHeads.delete(headKey);
+    else if (knownHead !== undefined && outcome.errorType === "STALE_DATA") {
+      knownHeads.delete(headKey);
+      return revert(input, change, true);
+    }
     if (outcome.state === "committed") return { ok: true };
     return {
       ok: false,

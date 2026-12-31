@@ -3,7 +3,9 @@
 name: Cloud E2E
 # Names the AWS case a run tests, so a release check can find the runs that
 # proved it (docs/eng/RELEASE_RUNBOOK.md).
-run-name: ${{ github.event.schedule == '32 3 * * 1' && 'Cloud E2E (weekly force-delete case)' || github.event.schedule == '42 3 * * 1' && 'Cloud E2E (weekly S3 case)' || inputs.aws-force-delete-case && 'Cloud E2E (force-delete case)' || inputs.aws-s3-case && 'Cloud E2E (S3 case)' || 'Cloud E2E' }}
+# A dispatch on another Radius version says so, so a release check doesn't take
+# it for a run of the pinned version.
+run-name: ${{ github.event.schedule == '32 3 * * 1' && 'Cloud E2E (weekly force-delete case)' || github.event.schedule == '42 3 * * 1' && 'Cloud E2E (weekly S3 case)' || inputs.aws-force-delete-case && 'Cloud E2E (force-delete case)' || inputs.aws-s3-case && 'Cloud E2E (S3 case)' || 'Cloud E2E' }}${{ inputs.radius-version && ' on Radius ' || '' }}${{ inputs.radius-version }}
 
 # The twelfth test layer, and the only one that touches a real cloud. It runs
 # `pnpm test:cloud` against real Microsoft Graph, real Azure Resource Manager,

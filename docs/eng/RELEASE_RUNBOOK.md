@@ -35,12 +35,13 @@ Edge needs nothing from you. The rest of this page is the stable release.
   ```
 
   Triage a failure with the [Cloud E2E runbook](./CLOUD_E2E_RUNBOOK.md) before you release.
-- If the release changes how an application or environment is deleted, or how Recipes are handled (the Recipe packs, their pins, or the Radius version the workflows install), confirm that both [weekly extended Cloud E2E](./CLOUD_E2E_RUNBOOK.md#weekly-extended-runs) cases passed on `main` at a commit that contains the last such change. A run of an older commit doesn't count, even if it ran later. Find each case's latest runs by name, `Cloud E2E (weekly force-delete case)` and `Cloud E2E (weekly S3 case)`, or `Cloud E2E (force-delete case)` and `Cloud E2E (S3 case)` for a dispatched one. Check that the run's commit contains the change, then check that its AWS journey ran and passed:
+- If the release changes how an application or environment is deleted, or how Recipes are handled (the Recipe packs, their pins, or the Radius version the workflows install), confirm that both [weekly extended Cloud E2E](./CLOUD_E2E_RUNBOOK.md#weekly-extended-runs) cases passed on `main` at a commit that contains the last such change. A run of an older commit doesn't count, even if it ran later. Find each case's latest runs by name, `Cloud E2E (weekly force-delete case)` and `Cloud E2E (weekly S3 case)`, or `Cloud E2E (force-delete case)` and `Cloud E2E (S3 case)` for a dispatched one. A dispatched run whose name ends with `on Radius <version>` installed another Radius version and doesn't count. Check that the run's commit contains the change, then check that its AWS journey ran and passed:
 
   ```bash
   gh run list --workflow cloud-e2e.yml --branch main --limit 50 \
     --json databaseId,displayTitle,headSha,conclusion \
-    --jq '.[] | select(.displayTitle | test("force-delete case|S3 case"))'
+    --jq '.[] | select(.displayTitle | test("force-delete case|S3 case"))
+      | select(.displayTitle | test(" on Radius ") | not)'
   git merge-base --is-ancestor <change-commit> <headSha> && echo contains
   gh run view <run-id> --json jobs \
     --jq '.jobs[].steps[] | select(.name == "Run AWS Cloud E2E") | .conclusion'
