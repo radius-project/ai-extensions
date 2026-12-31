@@ -262,7 +262,7 @@ export function createSetupStartService(dependencies: SetupStartDependencies) {
         stages: dependencies.buildStages({
           includeIdentity:
             needsAzureCredentials || provider === "aws" || provider === "gcp",
-          pluginCloud: isPluginCloudName(provider)
+          ...(isPluginCloudName(provider) ? { pluginCloud: true } : {})
         }),
         journey: {
           origin: data.origin || null,
