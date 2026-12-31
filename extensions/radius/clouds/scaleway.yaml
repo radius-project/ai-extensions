@@ -7,7 +7,7 @@ namespace: Scaleway
 scope:
   - projects
   - regions
-image: ghcr.io/kachawla/plugin-scaleway@sha256:07b673b2aa9e8ca328813a07093db6ee7c08535bc90821161543c00e9895c2ab
+image: ghcr.io/kachawla/plugin-scaleway@sha256:da8d127769adda9c5cbc64b081c2552df4c94b406f355214be09eb7a945daf17
 types:
   - Scaleway.ObjectStorage/Bucket
   - Scaleway.Queues/Queue
