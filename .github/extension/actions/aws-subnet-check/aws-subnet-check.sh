@@ -49,9 +49,15 @@ set_checked() {
     fi
 }
 
+# The AWS CLI's error text, without its leading blank line, cut only
+# far past a full AccessDenied message so the reason survives.
+error_text() {
+    sed -e :a -e '/./,$!d' "${WORK}/err" | head -c 2000 | tr '\r\n' '  '
+    }
+    
 api_error() {
     annotate error AWS_API_ERROR "AWS request failed" \
-        "$1 failed: $(head -c 300 "${WORK}/err" | tr '\r\n' '  ')"
+        "$1 failed: $(error_text)"
     exit 1
 }
 
@@ -95,7 +101,7 @@ main() {
         if grep -q 'InvalidSubnetID.NotFound' "${WORK}/err"; then
             subnet_problem AWS_SUBNET_NOT_FOUND "Subnet not found" \
                 "RADIUS_SUBNET_IDS names a subnet that does not exist in \
-${AWS_REGION}: $(head -c 300 "${WORK}/err" | tr '\r\n' '  ')"
+${AWS_REGION}: $(error_text)"
             exit 1
         fi
         api_error "ec2:DescribeSubnets"

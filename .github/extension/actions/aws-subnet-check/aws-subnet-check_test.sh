@@ -81,6 +81,14 @@ eks:DescribeCluster" >&2
 DescribeSubnets operation: You are not authorized to perform this operation." >&2
             exit 254
         fi
+        if [[ "${SCENARIO}" == subnets-denied-long ]]; then
+            echo >&2
+            echo "aws: [ERROR]: An error occurred (AccessDeniedException) when calling the " \
+            "DescribeSubnets operation: User: arn:aws:sts::111122223333:assumed-role/" \
+            "deploy/run is not authorized to perform: ec2:DescribeSubnets on resource: " \
+                        "arn:aws:ec2:us-west-2:111122223333:subnet/subnet-0a1 with an explicit deny in an identity-based policy" >&2
+                                    exit 254
+                                            fi
         for id in "$@"; do
             if ! jq -e --arg id "${id}" \
                 'any(.Subnets[]; .SubnetId == $id)' "${fixture}" >/dev/null; then
@@ -207,6 +215,11 @@ status="$(run subnets-denied subnet-0a1,subnet-0b1)"
 grep -q "^::error title=AWS request failed::\[AWS_API_ERROR\] \
 ec2:DescribeSubnets failed: aws: \\[ERROR\\]: An error occurred (UnauthorizedOperation)" \
     "${OUTPUT}" || fail "DescribeSubnets error message"
+    status="$(run subnets-denied-long subnet-0a1,subnet-0b1)"
+    [[ "${status}" == 1 ]] || fail "expected a refused DescribeSubnets to fail"
+    grep -q "with an explicit deny in an identity-based policy" "${OUTPUT}" ||
+        fail "long DescribeSubnets error lost its reason"
+        grep -q "failed:  " "${OUTPUT}" && fail "leading blank line became a double space"
 
 status="$(run zones-failed subnet-0a1,subnet-0b1)"
 [[ "${status}" == 1 ]] || fail "expected a failed zone lookup to fail"

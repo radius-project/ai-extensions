@@ -73,7 +73,7 @@ kc() {
 }
 
 error_text() {
-    head -c 300 "${WORK}/err" | tr '\r\n' '  '
+    sed -e :a -e '/./,$!d' "${WORK}/err" | head -c 2000 | tr '\r\n' '  '
 }
 
 cluster_field() {
@@ -237,7 +237,7 @@ kubectl_error() {
     if [[ -z "${line}" ]]; then
         line="$(error_text)"
     fi
-    printf '%s' "${line}" | head -c 300 | sed -E 's/[. ]+$//'
+    printf '%s' "${line}" | head -c 2000 | sed -E 's/[. ]+$//'
 }
 
 # Stops when the API server refused the request rather than being out of

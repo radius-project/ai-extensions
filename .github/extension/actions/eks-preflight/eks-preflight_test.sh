@@ -43,10 +43,11 @@ radius-cluster." >&2
                 exit 254
                 ;;
             denied)
+                echo >&2
                 echo "aws: [ERROR]: An error occurred (AccessDeniedException) when calling \
 the DescribeCluster operation: User: arn:aws:sts::111122223333:assumed-role/\
 deploy/run is not authorized to perform: eks:DescribeCluster on resource: \
-arn:aws:eks:us-east-2:111122223333:cluster/radius-cluster" >&2
+arn:aws:eks:us-east-2:111122223333:cluster/radius-cluster with an explicit deny in an identity-based policy" >&2
                 exit 254
                 ;;
         esac
@@ -259,7 +260,7 @@ expect_error EKS_CLUSTER_NOT_FOUND \
     DESCRIBE=not-found
 expect_error AWS_API_ERROR "eks:DescribeCluster for 'radius-cluster' failed: \
 aws: \\[ERROR\\]: An error occurred \(AccessDeniedException\).* is not authorized to perform: \
-eks:DescribeCluster" DESCRIBE=denied
+eks:DescribeCluster.* with an explicit deny in an identity-based policy" DESCRIBE=denied
 
 for status in CREATING DELETING FAILED PENDING; do
     cluster ".cluster.status = \"${status}\""
