@@ -2,6 +2,8 @@
 
 **Partial readiness; do not close Stage 7.** This read-only audit uses verified `main` at [`963e0265c4378e56375795dbec5b59aea724cf4c`](https://github.com/radius-project/ai-extensions/commit/963e0265c4378e56375795dbec5b59aea724cf4c). “On main” describes checked-in implementation and evidence, not a fresh test run or hosted qualification. PR evidence is separate. This audit did not change or exercise any live workflow, account, cloud resource or publication.
 
+The application-delete qualification recommendations below are historical. The [qualification evidence amendment](../2026-12-stage-7-qualification-evidence-amendment.md) defines the current release gate.
+
 ## Capability and evidence matrix
 
 Paths to tests are relative to the caller package unless otherwise stated. **Server** means the cited caller constructs a Canvas server, not merely that the source lives in `adapter-canvas`.
