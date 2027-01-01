@@ -278,6 +278,77 @@ describe("P0-A Radius runtime registration contract", () => {
     }
   );
 
+  it("refuses a Stage 1 model that a registered direct tool call names as appFile", async () => {
+    const model =
+      "resource app 'Radius.Core/applications@2025-08-01-preview' = {}\n";
+    const files: Record<string, string> = {
+      ".radius/app.bicep": model,
+      ".radius/app.origin.json": serializeAppOrigin({
+        generatedAt: "2026-12-01T00:00:00Z",
+        sourceCommit: "a".repeat(40),
+        skillVersion: "",
+        radiusVersion: "",
+        appBicepHash: hashAppBicep(model),
+        stage: "model"
+      })
+    };
+    const execute = vi.fn<
+      Parameters<typeof createDeploymentRepository>[0]["execute"]
+    >((_command, args, _options, callback) => {
+      const path = args[1]?.match(/contents\/(.+)\?ref=feature$/u)?.[1];
+      const content = path === undefined ? undefined : files[path];
+      if (content === undefined)
+        throw new Error(`Unexpected command ${args.join(" ")}`);
+      callback(
+        null,
+        JSON.stringify({
+          content: Buffer.from(content).toString("base64"),
+          encoding: "base64",
+          size: Buffer.byteLength(content)
+        }),
+        ""
+      );
+      return {};
+    });
+    const repository = createDeploymentRepository({
+      execute,
+      redactDiagnostic: redactCredentials
+    });
+    const harness = await createRuntimeSdkHarness({}, (deps) => {
+      deps.deployment = createFakeDeploymentRuntime({
+        resolveDeployment: async () => null
+      });
+      deps.readDeploymentModel = createDeployModelSource({
+        readWorkspace: async () => null,
+        readRepository: repository.readFileResult,
+        redactDiagnostic: redactCredentials
+      });
+    });
+    try {
+      const deploy = harness.extension.tools.find(
+        ({ name }) => name === "radius_deploy"
+      );
+      if (!deploy) throw new Error("Missing registered deploy tool");
+      const result = await deploy.handler({
+        repo: "explicit/app",
+        branch: "feature",
+        environment: "production",
+        appFile: ".radius/app.bicep"
+      });
+      expect(result).toContain(
+        "The application model needs radius-app-plan, then radius-app-complete for azure before it can deploy. Nothing was deployed."
+      );
+      expect(execute.mock.calls.map(([, args]) => args[1])).toEqual([
+        "/repos/explicit/app/contents/.radius/app.bicep?ref=feature",
+        "/repos/explicit/app/contents/.radius/app.origin.json?ref=feature"
+      ]);
+      expect(harness.deps.deployment.owner.lookup().kind).toBe("missing");
+      expect(harness.deps.deployment.owner.hasActiveWork()).toBe(false);
+    } finally {
+      await harness.extension.shutdown("test");
+    }
+  });
+
   it("starts, observes and repeats through the shared runtime without Canvas or loopback HTTP", async () => {
     let finish: () => void = () => {};
     const workflow = new Promise<void>((resolve) => {
