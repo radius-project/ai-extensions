@@ -3408,7 +3408,6 @@ describe.skipIf(process.platform === "win32")(
       "stops before any cleanup when the %s workflows find the environment is now AWS",
       async (set) => {
         const generated = await generateDeleteWorkflow("dev", {
-          includeAws: true,
           fetchTemplate: readTemplate
         });
         const committed =
@@ -3470,7 +3469,6 @@ describe.skipIf(process.platform === "win32")(
     // dispatcher sees AZURE_CLIENT_ID for an environment saved as AWS.
     it("stops before any cleanup when an AWS environment's repository also has AZURE_CLIENT_ID", async () => {
       const generated = await generateDeleteWorkflow("dev", {
-        includeAws: true,
         fetchTemplate: readTemplate
       });
       const { deleteRadiusEnvironment, seen } = deletionThroughDispatcher(
@@ -3505,7 +3503,6 @@ describe.skipIf(process.platform === "win32")(
 
     it("runs the AWS job for an AWS environment", async () => {
       const generated = await generateDeleteWorkflow("dev", {
-        includeAws: true,
         fetchTemplate: readTemplate
       });
       const { deleteRadiusEnvironment, seen } = deletionThroughDispatcher(

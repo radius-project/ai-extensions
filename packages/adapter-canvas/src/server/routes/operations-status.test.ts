@@ -142,7 +142,6 @@ function createDependencies(
   overrides: Partial<CreateOperationDependencies> = {}
 ): CreateOperationDependencies {
   return {
-    awsEnabled: true,
     claimSelectionHandle: () => ({
       ok: true,
       login: "octocat",
@@ -1173,24 +1172,6 @@ describe("handleCreateOperation (POST /api/operations)", () => {
       expect(startOperation).not.toHaveBeenCalled();
     }
   );
-
-  it("refuses an AWS environment without starting an operation while the AWS switch is off", async () => {
-    const recording = await runCreate(
-      JSON.stringify({
-        repo: "octo/app",
-        environment: "staging",
-        provider: "aws",
-        ...VALID_AWS_INPUT
-      }),
-      createDependencies({ awsEnabled: false, isValidRepoSlug: () => true })
-    );
-    expect(recording.status).toBe(400);
-    expect(JSON.parse(recording.body)).toEqual({
-      error:
-        'Creating AWS environments isn\'t supported yet. "staging" was not created.',
-      code: "provider-unsupported"
-    });
-  });
 
   it.each([
     ["a 64-character role name", { roleName: "r".repeat(64) }],

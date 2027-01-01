@@ -40,7 +40,7 @@ export type EnvironmentDeleteAdmission<Operation> =
     };
 
 export async function admitEnvironmentDelete<Operation>(
-  input: { repo: string; environment: string; awsEnabled: boolean },
+  input: { repo: string; environment: string },
   ports: {
     activeDeleteOperation(repo: string, environment: string): Operation | null;
     // The per-environment claim deploys and application deletes hold while
@@ -81,7 +81,7 @@ export async function admitEnvironmentDelete<Operation>(
 }
 
 async function admitUnclaimed<Operation>(
-  input: { repo: string; environment: string; awsEnabled: boolean },
+  input: { repo: string; environment: string },
   ports: {
     readActiveDeployment(
       repo: string,
@@ -93,7 +93,7 @@ async function admitUnclaimed<Operation>(
     ): Promise<EnvironmentDeleteTarget>;
   }
 ): Promise<EnvironmentDeleteAdmission<Operation>> {
-  const { repo, environment, awsEnabled } = input;
+  const { repo, environment } = input;
   let deployment: ActiveDeployment | null;
   try {
     deployment = await ports.readActiveDeployment(repo, environment);
@@ -130,7 +130,7 @@ async function admitUnclaimed<Operation>(
     return { kind: "target-unreadable", error };
   }
   const { provider } = target;
-  if (provider === "azure" || (provider === "aws" && awsEnabled)) {
+  if (provider === "azure" || provider === "aws") {
     return { kind: "admitted", provider, target };
   }
   return { kind: "provider-unsupported", provider };

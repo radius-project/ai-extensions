@@ -46,9 +46,6 @@ export interface OpenCloudCanvasOptions {
   readonly repository: string;
   readonly branch: string;
   readonly workspacePath: string;
-  // The AWS switch, on by default as users run. False turns it off, as
-  // RADIUS_CANVAS_AWS=0 does.
-  readonly aws?: boolean;
 }
 
 /** One test's view of the Radius canvas. */
@@ -103,8 +100,7 @@ const harnessTest = base.extend<CloudCanvasFixtures>({
             title: options.title,
             mode: "cloud",
             workspacePath: options.workspacePath,
-            initialPage: options.initialPage,
-            awsEnabled: options.aws !== false
+            initialPage: options.initialPage
           });
           let diagnostics:
             Awaited<ReturnType<typeof observeCloudDiscovery>> | undefined;
@@ -203,12 +199,6 @@ const appTest = copilotAppTest.extend<
           return radiusCanvasSlot.current.target;
         },
         async open(options) {
-          // The app reads the AWS switch from its own environment, which
-          // this host doesn't set, so AWS stays on.
-          if (options.aws === false)
-            throw new Error(
-              "The Copilot app host can't turn the AWS switch off. Use the harness host."
-            );
           const attached = radiusCanvasSlot.current;
           if (!attached)
             throw new Error(

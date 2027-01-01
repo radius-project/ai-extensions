@@ -50,7 +50,6 @@ export function createProductionApplicationDelete(
     resolveDeploymentWith: (execute, redact) =>
       deploymentLookupFor(execute, redact).resolveEnvDeployment,
     confirm: createApplicationDeleteConfirmation(ports.approval),
-    awsEnabled: false,
     now: Date.now,
     id: randomUUID,
     recovery: ports.recovery,

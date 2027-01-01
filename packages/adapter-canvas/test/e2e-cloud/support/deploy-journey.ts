@@ -71,19 +71,15 @@ export const REQUIRED_LIFECYCLE_WORKFLOWS: readonly string[] = [
 ];
 
 /**
- * The workflows the Azure journey requires on the default branch. With AWS on,
- * the canvas also publishes the AWS deploy and delete workflows, so requiring
- * them proves the run had AWS on.
+ * The workflows the Azure journey requires on the default branch. The canvas
+ * also publishes the AWS deploy and delete workflows in every repository.
  */
-export function azureLifecycleWorkflows(awsOn: boolean): readonly string[] {
-  if (!awsOn) return REQUIRED_LIFECYCLE_WORKFLOWS;
-  return [
-    ...REQUIRED_LIFECYCLE_WORKFLOWS,
-    ...[DEPLOY_AWS_FILE, DELETE_AWS_FILE, DELETE_ENV_AWS_FILE].map(
-      (file) => `.github/workflows/${file}`
-    )
-  ];
-}
+export const AZURE_LIFECYCLE_WORKFLOWS: readonly string[] = [
+  ...REQUIRED_LIFECYCLE_WORKFLOWS,
+  ...[DEPLOY_AWS_FILE, DELETE_AWS_FILE, DELETE_ENV_AWS_FILE].map(
+    (file) => `.github/workflows/${file}`
+  )
+];
 
 /**
  * Environment variables the Azure deploy and delete workflows read.

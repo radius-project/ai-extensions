@@ -13,7 +13,7 @@ describe("RADIUS_AUTHORED_WORKFLOW_PATHS", () => {
       { get: () => "name: radius\n" }
     );
     const committed = [
-      ...deployWorkflowFiles(true),
+      ...deployWorkflowFiles(),
       ...Object.keys(generateDeleteWorkflow("prod", anyTemplate))
     ].map((file) => `.github/workflows/${file}`);
 

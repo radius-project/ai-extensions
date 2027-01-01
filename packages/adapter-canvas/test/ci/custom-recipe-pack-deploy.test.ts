@@ -57,7 +57,7 @@ async function generatedWorkflows(): Promise<Record<string, string>> {
     },
     now: () => 0
   });
-  return generate("dev", ".radius/app.bicep", { includeAws: true });
+  return generate("dev", ".radius/app.bicep");
 }
 
 function steps(workflow: string): Step[] {

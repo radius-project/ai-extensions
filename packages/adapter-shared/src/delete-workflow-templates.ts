@@ -11,16 +11,16 @@ import {
 } from "@radius-project/core";
 import { parse } from "yaml";
 
-export function deleteApplicationWorkflowFiles(includeAws: boolean): string[] {
-  return includeAws ?
-      [DELETE_APP_DISPATCHER_FILE, DELETE_AZURE_FILE, DELETE_AWS_FILE]
-    : [DELETE_APP_DISPATCHER_FILE, DELETE_AZURE_FILE];
+export function deleteApplicationWorkflowFiles(): string[] {
+  return [DELETE_APP_DISPATCHER_FILE, DELETE_AZURE_FILE, DELETE_AWS_FILE];
 }
 
-export function deleteEnvironmentWorkflowFiles(includeAws: boolean): string[] {
-  return includeAws ?
-      [DELETE_ENV_DISPATCHER_FILE, DELETE_ENV_AZURE_FILE, DELETE_ENV_AWS_FILE]
-    : [DELETE_ENV_DISPATCHER_FILE, DELETE_ENV_AZURE_FILE];
+export function deleteEnvironmentWorkflowFiles(): string[] {
+  return [
+    DELETE_ENV_DISPATCHER_FILE,
+    DELETE_ENV_AZURE_FILE,
+    DELETE_ENV_AWS_FILE
+  ];
 }
 
 // The delete workflows a release before AWS committed: no AWS provider
@@ -50,8 +50,11 @@ export async function renderDeleteWorkflowBundle(
   sourceRevision: string,
   fetchTemplate: (file: string, revision: string) => Promise<string>
 ): Promise<Record<string, string>> {
-  const applicationFiles = deleteApplicationWorkflowFiles(includeAws);
-  const environmentFiles = deleteEnvironmentWorkflowFiles(includeAws);
+  // The immutable "azure" bundle leaves out the AWS provider workflows.
+  const included = (file: string) =>
+    includeAws || (file !== DELETE_AWS_FILE && file !== DELETE_ENV_AWS_FILE);
+  const applicationFiles = deleteApplicationWorkflowFiles().filter(included);
+  const environmentFiles = deleteEnvironmentWorkflowFiles().filter(included);
   const files = [...applicationFiles, ...environmentFiles];
   const templates = Object.fromEntries(
     await Promise.all(

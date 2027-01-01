@@ -12,13 +12,11 @@ import { resolveGhCommandPresentation } from "../gh-command-resolution.js";
 import { createDeploymentDelivery } from "../server/services/deployment-delivery.js";
 
 export function createProductionDeploymentRuntime(options: {
-  awsEnabled: boolean;
   reserveMutation: ProductionDeploymentPorts["reserveMutation"];
   delivery?: ProductionDeploymentPorts["delivery"];
 }) {
   const delivery = createDeploymentDelivery(options.delivery);
   const runtime = createSharedDeploymentRuntime({
-    awsEnabled: options.awsEnabled,
     reserveMutation: options.reserveMutation,
     execute: cliExec,
     ghCommandPresentation: resolveGhCommandPresentation(),

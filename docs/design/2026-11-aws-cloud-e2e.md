@@ -7,7 +7,7 @@ This amends the [Cloud E2E environment lifecycle](./2026-08-cloud-e2e-environmen
 
 ## Current state
 
-The Cloud E2E tests run the canvas against real Azure once a day: create an environment, deploy, delete, and check that nothing is left. AWS setup, deploy, and delete are on `main` behind the `RADIUS_CANVAS_AWS` switch, now on by default, but only tests with a fake `aws` CLI cover them. Setup creates one IAM role per repository, called the deploy role, that the repository's GitHub deploy workflows sign in to, and each environment adds its own permissions to it.
+The Cloud E2E tests run the canvas against real Azure once a day: create an environment, deploy, delete, and check that nothing is left. AWS setup, deploy, and delete are on `main`, but only tests with a fake `aws` CLI cover them. Setup creates one IAM role per repository, called the deploy role, that the repository's GitHub deploy workflows sign in to, and each environment adds its own permissions to it.
 
 A fake CLI can't show that AWS accepts the product's calls, that a pod can reach the database a recipe created, or that delete leaves nothing behind. A change that breaks AWS would reach users silently, and a leak would keep billing until someone noticed.
 
@@ -21,7 +21,7 @@ Run AWS in the daily Cloud E2E job right after Azure, in the Radius project's AW
 
 - The AWS test runs in Cloud E2E once a day and on manual dispatch, and never on pull requests.
 - The AWS test runs on both canvas hosts, the same as Azure: the default harness, and the opt-in GitHub Copilot app host, where the Radius agent also models the fixture's app.
-- The Azure test runs with the AWS switch on, so it catches Azure regressions from the AWS workflows the canvas adds to every repository.
+- The Azure test catches Azure regressions from the AWS workflows the canvas adds to every repository.
 - A pod can reach every managed service in the `aws-eks` recipe pack, and the check catches nodes that can't.
 - Deleting both environments leaves only the deploy role and the GitHub identity provider.
 - Cleanup removes what a failed run leaves behind, without touching Radius's own test resources.
@@ -126,7 +126,7 @@ The ai-extensions maintainers own both clusters, and upgrades are automated. Eac
 
 ### What the test does
 
-Each step runs in the canvas, in order, with the AWS switch on.
+Each step runs in the canvas, in order.
 
 1. **Preflight.** The account, both clusters, and the isolated node group are as expected, and both clusters' upgrade policy is `STANDARD`. Nothing from an earlier run is left. The node groups are updated if needed and scaled up.
 2. **Create the main environment.** Setup reuses the deploy role, and adds exactly the trust subjects GitHub's format and the fixture's own OIDC settings give for the environment, one inline policy, and one access entry. Verify succeeds. The IAM policy simulator allows the deploy role RDS and EKS actions in `us-east-2` and denies them in `us-west-1`.
@@ -145,7 +145,7 @@ Why some steps work the way they do:
 - **17 minutes:** an EKS token lasts 15 minutes, and the API server keeps a token review it accepted for up to 2 more, its default cache time, so a Kubernetes write more than 17 minutes in proves token refresh works. The clock starts at the refresher's first log line, and the write's time is the late `Secret`'s `creationTimestamp`, set by the API server. The deploy log can't time a write: `rad deploy` prints nothing per resource in a workflow, and its completion line can come minutes after the last write. The deploy stage measures the gap, and a last stage after the leftover check fails the run if it's too short, so a run that can't prove it still cleans up after itself. With one database, the local runs' last write came 12.7 and 12.8 minutes after the first token, so the fixture app adds a second database: its RDS create starts after the client is deployed, and a secret that depends on it is written after that, about 20 minutes into the deploy. Holding the client's readiness back doesn't work: Radius finishes a container once its Deployment is applied, without waiting for it to be ready, so a resource that depends on the container is written at once. Only real work, here a second RDS create, can delay a write.
 - **Failed deploy:** the failing app is a secret whose key Kubernetes rejects, with its value from a `@secure()` parameter, because the canvas refuses to graph a secret whose value is a literal. It is a secret, not a container, because since #1216 the containers recipe creates an IAM role and a Pod Identity association before Kubernetes rejects the Deployment. The stage checks the deploy's log for the API server's refusal of that key, so a deploy that fails for another reason doesn't pass. After a recipe fails, Radius keeps the failed deployment's ID and refuses an ordinary delete until it can read what the deployment created, which the GitHub-hosted control plane can't restore (#1301). A successful redeploy clears that ID (radius-project/radius#13841), so step 5 redeploys the fixed app, `FIXTURE_AWS_FIXED_DEPLOY_SHA`, before its ordinary delete. The nightly never forces it: a forced delete would hide the failure step 5 exists to catch. A user who doesn't redeploy has to force the delete instead (#1401), which only the force-delete case tests. Each step commits its model's `.radius/` onto `main` for the deploy, without force, and puts the baseline's back after it. The S3 case skips steps 4 and 5, to fit its blocked delete in the job.
 - **Final snapshots:** AWS Cloud Control always takes one when it deletes an RDS instance, also a known Radius issue, and Radius takes a `<cluster>-final-<time>` cluster snapshot when it deletes the MongoDB recipe's DocumentDB cluster. The pinned recipes copy the app's tags to them, so the test finds each one by its source instance or cluster, checks its tags, and deletes it.
-- **Radius build:** the AWS workflows use Radius `edge` on purpose, because no Radius release has the fixes AWS needs yet. A planned change moves AWS to that release before AWS ships. Each run records the Radius versions it used.
+- **Radius build:** the AWS workflows use Radius `edge` on purpose, because no Radius release has the fixes AWS needs yet. AWS launches on edge, and #1130 moves AWS to that release after launch. Each run records the Radius versions it used.
 - **Probe pods:** Kubernetes Jobs in the app's namespace with the app's Radius labels, so the lifecycle design's cleanup rule covers them. A probe that can't start, or can't try the connect because its image lacks a tool or the node can't resolve the name, fails the test instead of passing as a timeout. The probe image needs `getent`, `nc`, and `date`, so BusyBox doesn't work and Alpine does.
 
 Each managed service in the pack gets a row in the connection check and a resource in the fixture app.

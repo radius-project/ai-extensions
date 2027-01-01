@@ -75,7 +75,8 @@ runs:
         # MasterUserPassword, into its response (radius-project/radius#13457),
         # and its catalog has no aws-eks pack. No release has the fix yet, so the
         # AWS templates pass their own edge default (AWS_RADIUS_RELEASE in the
-        # core package). #1130 moves AWS to the first release with both.
+        # core package). After launch, #1130 moves AWS to the first release with
+        # both.
         RADIUS_INSTALL_REF: v0.63.0
         # Immutable commit of RADIUS_INSTALL_REF; load-contrib-catalog fetches the
         # recipe catalog at this commit so a moved tag cannot change recipes.

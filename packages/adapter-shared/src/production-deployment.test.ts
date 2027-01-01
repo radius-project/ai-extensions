@@ -15,8 +15,8 @@ import {
   DEPLOY_RAD_COMMANDS_STEP,
   DEPLOY_DISPATCHER_FILE,
   DEPLOY_AWS_FILE,
-  generateDeployWorkflow,
   stripAwsDispatcherJob,
+  generateDeployWorkflow,
   stripWorkflowRunTrigger
 } from "@radius-project/core";
 import { deploymentTemplates } from "../test/fixtures/deployment-workflows.js";
@@ -59,8 +59,8 @@ function fixture(
     // Templates for the workflows committed in the repository, when they
     // differ from the current ones.
     committedTemplates?: Readonly<Record<string, string>>;
-    // AWS on, with the branch's workflows from a Canvas with AWS off on a
-    // protected branch: the AWS workflow is missing and writes are refused.
+    // The branch's workflows from before AWS, on a protected branch: the AWS
+    // workflow is missing and writes are refused.
     protectedAzureBranch?: boolean;
   } = {}
 ) {
@@ -77,10 +77,15 @@ function fixture(
     ".radius/app.bicep",
     options.committedTemplates ?? deploymentTemplates
   );
-  delete generated[DEPLOY_AWS_FILE];
-  generated[DEPLOY_DISPATCHER_FILE] = stripAwsDispatcherJob(
-    stripWorkflowRunTrigger(generated[DEPLOY_DISPATCHER_FILE])
+  generated[DEPLOY_DISPATCHER_FILE] = stripWorkflowRunTrigger(
+    generated[DEPLOY_DISPATCHER_FILE]
   );
+  if (options.protectedAzureBranch) {
+    delete generated[DEPLOY_AWS_FILE];
+    generated[DEPLOY_DISPATCHER_FILE] = stripAwsDispatcherJob(
+      generated[DEPLOY_DISPATCHER_FILE]
+    );
+  }
   const http = (value: unknown) => "HTTP/2 200\n\n" + JSON.stringify(value);
   const execute: ProductionDeploymentPorts["execute"] = (
     command,
@@ -400,7 +405,6 @@ function fixture(
   const sendNotice = vi.fn();
   const ports: ProductionDeploymentPorts = {
     reserveMutation: testDeploymentReservation(),
-    awsEnabled: Boolean(options.protectedAzureBranch),
     execute,
     readProcessEnv: () => ({}),
     ghCredentialSource: () => "injected",
@@ -1237,7 +1241,7 @@ describe("shared production deployment composition", () => {
     expect(events).toHaveBeenCalledTimes(1);
   });
 
-  it("deploys Azure with AWS on from a protected branch without the AWS workflow, and without a publication warning", async () => {
+  it("deploys Azure from a protected branch without the AWS workflow, and without a publication warning", async () => {
     const { runtime, calls, diagnostics } = fixture({
       dispatch: "success",
       environmentVariables: "AZURE_CLIENT_ID\tclient-id\n",

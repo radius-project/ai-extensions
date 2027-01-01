@@ -9,8 +9,7 @@ import {
 } from "./github-environment.js";
 import {
   classifyProvider,
-  parseGitHubEnvironmentVariables,
-  type ClassifiedProvider
+  parseGitHubEnvironmentVariables
 } from "../../provider-classification.js";
 
 // What environment deletion needs to know about a GitHub environment: its
@@ -78,22 +77,6 @@ async function readEnvironmentVariables(
       { timeout: 15000 }
     )
   );
-}
-
-/**
- * Reads the provider whose job the dispatcher workflows run. They test the
- * marker variables with `-n`, so empty values are ignored here too. Throws on
- * an API or permission failure.
- */
-export function createEnvironmentProviderReader(
-  runCommand: EnvironmentTargetCommandRunner
-): (repo: string, environment: string) => Promise<ClassifiedProvider> {
-  return async (repo, environment) => {
-    const vars = await readEnvironmentVariables(runCommand, repo, environment);
-    return classifyProvider(
-      Object.fromEntries(Object.entries(vars).filter(([, value]) => value))
-    );
-  };
 }
 
 /**

@@ -8,8 +8,7 @@
 // fragment unique in the document, so the credential client script can keep
 // addressing them by ID from either context.
 
-// AWS stays "coming soon" until the developer-only AWS switch is on.
-export function credentialFormMarkup(awsEnabled: boolean): string {
+export function credentialFormMarkup(): string {
   return `<div class="rad-card" id="cred-form-card">
     <div class="rad-card__title" id="cred-form-title" style="margin:0 0 8px;">Create Credential Profile</div>
     <div class="rad-section">
@@ -23,11 +22,7 @@ export function credentialFormMarkup(awsEnabled: boolean): string {
           <div class="rad-select-wrap" style="display:block;">
             <select id="cred-provider-select" style="width:100%; min-width:0;">
               <option value="azure">Azure</option>
-              ${
-                awsEnabled ?
-                  '<option value="aws">AWS</option>'
-                : '<option value="aws" disabled>AWS (coming soon)</option>'
-              }
+              <option value="aws">AWS</option>
             </select>
           </div>
         </div>

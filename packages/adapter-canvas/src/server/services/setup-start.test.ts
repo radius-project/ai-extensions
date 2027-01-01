@@ -40,10 +40,9 @@ const aws = {
   vpcId: "vpc-0f1e",
   subnetIds: "subnet-a,subnet-b"
 };
-function harness(awsEnabled = true) {
+function harness() {
   const registry = createRegistry();
   const deps: SetupStartDependencies = {
-    awsEnabled,
     isValidRepoSlug,
     isResourceGroupName,
     isAksClusterName,
@@ -79,14 +78,12 @@ function harness(awsEnabled = true) {
 }
 describe("shared setup admission", () => {
   it.each([
-    [{}, "provider-unsupported"],
-    [{ namespace: "INVALID NAMESPACE" }, "provider-unsupported"],
     [{ repo: "invalid" }, "invalid-repo"],
     [{ environment: " " }, "environment-required"]
   ])(
-    "preserves disabled AWS admission ordering for %j",
+    "refuses invalid AWS input before any conflict check or account claim for %j",
     async (patch, code) => {
-      const h = harness(false);
+      const h = harness();
       const conflict = vi.spyOn(h.deps, "startConflict");
       const create = vi.spyOn(h.deps, "createOperation");
       expect(
@@ -102,12 +99,6 @@ describe("shared setup admission", () => {
       expect(h.deps.scheduleEnvironmentOperation).not.toHaveBeenCalled();
     }
   );
-  it("keeps Azure available with AWS disabled", async () => {
-    const h = harness(false);
-    expect(
-      (await h.start({ data: azure, claimAccount: h.claimAccount })).status
-    ).toBe(202);
-  });
   it.each([
     { roleName: "fixture-role", existingRoleArn: "" },
     {

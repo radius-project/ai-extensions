@@ -16,7 +16,6 @@ export function createTestCanvasServerRuntime(
     ProductionCanvasServerRuntimeOptions,
     | "environment"
     | "accountContext"
-    | "awsEnabled"
     | "deploymentRuntime"
     | "applicationDeleteRecovery"
     | "reserveDeploymentMutation"
@@ -26,7 +25,6 @@ export function createTestCanvasServerRuntime(
         ProductionCanvasServerRuntimeOptions,
         | "environment"
         | "accountContext"
-        | "awsEnabled"
         | "deploymentRuntime"
         | "applicationDeleteRecovery"
         | "reserveDeploymentMutation"
@@ -44,7 +42,6 @@ export function createTestCanvasServerRuntime(
     createProductionEnvironmentBinding({
       ...options,
       accountContext,
-      awsEnabled: options.awsEnabled ?? false,
       invalidateEnvironmentListing: invalidateEnvironmentListCache,
       get environmentOperationRunner() {
         return options.environmentOperationRunner;
@@ -53,9 +50,6 @@ export function createTestCanvasServerRuntime(
   return {
     ...createProductionCanvasServerRuntime({
       ...options,
-      // Off unless a test turns it on, so the rollback path, AWS off, stays
-      // covered. Suites that test AWS turn it on.
-      awsEnabled: options.awsEnabled ?? false,
       deploymentRuntime:
         options.deploymentRuntime ??
         createTestDeploymentRuntime({ reserveMutation }),
