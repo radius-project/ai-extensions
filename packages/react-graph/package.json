@@ -74,7 +74,7 @@
     "@vitest/browser": "catalog:",
     "@vitest/browser-playwright": "^5.1.2",
     "dagre": "0.8.5",
-    "playwright": "^1.66.0",
+    "playwright": "^1.66.1",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "vitest": "catalog:"
